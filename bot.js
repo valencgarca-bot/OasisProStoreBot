@@ -9,6 +9,7 @@ const path = require('path');
 // ⚙️ CONFIGURACIÓN PRINCIPAL - OASIS PROSTORE
 // =========================================================================
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8NuI46rdSRdEOIMWnuzkU';
+const BOT_USERNAME_DISPLAY = process.env.BOT_USERNAME_DISPLAY || '@OasisProStoreBot';
 
 const OWNERS_DEFAULT = ['netflixaccesocomplemx', 'oasisprostore'];
 const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || '')
@@ -156,6 +157,12 @@ function extraerEmailsYUsuarioObjetivo(textoSinComando) {
         : (textoRestante.trim().split(/\s+/).find(t => /^[a-zA-Z0-9_]{3,32}$/.test(t)) || '').toLowerCase();
 
     return { emails: emailsUnicos, usuarioObjetivo };
+}
+
+function construirBloqueCuentasAsignadas(emails) {
+    return emails
+        .map(em => `🎬 <b>CUENTA DE NETFLIX</b>\n📧 <code>${em}</code>\n🤖 Bot: <b>${BOT_USERNAME_DISPLAY}</b>`)
+        .join('\n────────────────────\n');
 }
 
 // =========================================================================
@@ -326,7 +333,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
     const enlaces = extraerEnlacesDeBotones(html);
     const codigos = extraerCodigosNumericos(cuerpoSinPie);
 
-    // 4. Restablecer contraseña: enlace del botón rojo
     if (opcionKey === 'reset_password') {
         if (tipoCorreo !== 'reset_password' && !enlaces.some(e => /password|reset|loginhelp/i.test(e.url + ' ' + e.label))) {
             return { success: false };
@@ -341,7 +347,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 3. Nueva solicitud de inicio de sesión: enlace del botón rojo ("Aprobar")
     if (opcionKey === 'new_login_request') {
         const botonAprobar = enlaces.find(e =>
             /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
@@ -353,7 +358,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 1. Acceso temporal (código o enlace si aplica)
     if (opcionKey === 'temp_access') {
         if (tipoCorreo !== 'temp_access') return { success: false };
         if (codigos.length > 0) {
@@ -368,7 +372,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 2. Código inicio sesión
     if (opcionKey === 'signin_code') {
         if (tipoCorreo === 'verification_code' || tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
             return { success: false };
@@ -379,7 +382,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 5. Código verificación
     if (opcionKey === 'verification_code') {
         if (tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
             return { success: false };
@@ -903,11 +905,14 @@ async function manejarMensaje(msg) {
         return enviarMensaje(
             chatId,
             `🔄 <b>RENOVACIÓN MASIVA COMPLETADA (30 DÍAS)</b>\n` +
-            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
+            `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
             `- Correos renovados: <b>${renovados}</b>\n` +
             `- No encontrados en ese usuario: <b>${noEncontrados}</b>\n` +
-            `- Nueva fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
-            `- Nueva fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>`
+            `- Fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
+            `- Duración: <b>30 días</b>\n` +
+            `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>\n\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            construirBloqueCuentasAsignadas(emails)
         );
     }
 
@@ -946,7 +951,7 @@ async function manejarMensaje(msg) {
         return enviarMensaje(
             chatId,
             `🗑️ <b>CORREOS RETIRADOS SIN LÍMITE</b>\n` +
-            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
+            `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
             `- Total procesados: <b>${emails.length}</b>\n` +
             `- Eliminados correctamente: <b>${eliminados}</b>\n` +
             `- No estaban asignados: <b>${noTenidos}</b>`
@@ -1055,7 +1060,7 @@ async function manejarMensaje(msg) {
                 return enviarMensaje(chatId, '⛔ Solo puedes asignar correos a los clientes creados por ti.');
             }
 
-            let asignados = 0;
+            const asignadosLista = [];
             let bloqueados = 0;
 
             for (const email of emails) {
@@ -1074,15 +1079,23 @@ async function manejarMensaje(msg) {
                         estado = 'ACTIVO'`,
                     [email, usuarioObjetivo, usuario.username, accesoPropio.registro.fecha_compra, accesoPropio.registro.fecha_vencimiento]
                 );
-                asignados++;
+                asignadosLista.push(email);
             }
+
+            const bloqueCuentas = asignadosLista.length
+                ? `\n\n━━━━━━━━━━━━━━━━━━━━\n${construirBloqueCuentasAsignadas(asignadosLista)}`
+                : '';
 
             return enviarMensaje(
                 chatId,
-                `✅ <b>ASIGNACIÓN MASIVA COMPLETADA</b>\n` +
-                `- Cliente: <b>@${usuarioObjetivo}</b>\n` +
-                `- Asignados correctamente: <b>${asignados}</b>\n` +
-                `- Bloqueados (no autorizados por el dueño): <b>${bloqueados}</b>`
+                `✅ <b>CORREOS ASIGNADOS SIN LÍMITE (30 DÍAS)</b>\n` +
+                `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
+                `- Cantidad asignada: <b>${asignadosLista.length} correo(s)</b>\n` +
+                `- Fecha de compra: <b>${isoADMY(userDestino.fecha_compra || calcularCiclo30Dias().compraISO)}</b>\n` +
+                `- Duración: <b>30 días</b>\n` +
+                `- Fecha de vencimiento: <b>${isoADMY(userDestino.fecha_vencimiento || calcularCiclo30Dias().vencimientoISO)}</b>\n` +
+                `- Bloqueados (no autorizados por el dueño): <b>${bloqueados}</b>` +
+                bloqueCuentas
             );
         }
 
@@ -1109,7 +1122,9 @@ async function manejarMensaje(msg) {
             `- Cantidad asignada: <b>${emails.length} correo(s)</b>\n` +
             `- Fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
             `- Duración: <b>30 días</b>\n` +
-            `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>`
+            `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>\n\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            construirBloqueCuentasAsignadas(emails)
         );
     }
 
