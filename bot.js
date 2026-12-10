@@ -178,7 +178,7 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🧠 CLASIFICACIÓN Y EXTRACCIÓN PRECISA POR TIPO DE CORREO
+// 🧠 CLASIFICACIÓN Y EXTRACCIÓN ESTRICTA POR TIPO DE CORREO
 // =========================================================================
 function convertirDigitosOccidentales(str) {
     return String(str || '')
@@ -198,7 +198,6 @@ function enlaceNetflixSeguro(value) {
         const u = new URL(value);
         if (u.protocol !== 'https:' || u.username || u.password) return null;
         if (u.hostname !== 'netflix.com' && !u.hostname.endsWith('.netflix.com')) return null;
-        // Excluir enlaces genéricos de ayuda o centro de ayuda
         if (/\/help(\/|$|\?)/i.test(u.pathname)) return null;
         return u.href;
     } catch (_) {
@@ -220,7 +219,6 @@ function extraerEnlacesDeBotones(html) {
         resultados.push({ url: hrefLimpio, label: etiquetaTexto });
     }
 
-    // Respaldo si el enlace viene fuera de etiqueta <a>
     const rawUrls = html.match(/https:\/\/[^\s"'<>]+/gi) || [];
     for (const u of rawUrls) {
         const hrefLimpio = enlaceNetflixSeguro(u.replace(/&amp;/g, '&'));
@@ -243,46 +241,39 @@ function extraerCodigosNumericos(textoNormalizado) {
     return filtrados.length ? filtrados : candidatos;
 }
 
-// Detecta la categoría real del correo de Netflix (multi-idioma)
 function detectarTipoCorreoNetflix(textoCombinado) {
     const t = textoCombinado.toLowerCase();
 
-    // 4. Restablecer contraseña
     if (
         /(reset\s*password|restablec[eé]\s*tu\s*contrase[ñn]a|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*)?mot\s*de\s*passe|إعادة\s*تعيين\s*كلمة\s*المرور|password\s*reset)/i.test(t)
     ) {
         return 'reset_password';
     }
 
-    // 3. Nueva solicitud de inicio de sesión / Aprobar dispositivo
     if (
         /(nueva\s*solicitud\s*de\s*inicio\s*de\s*sesi[oó]n|aprueba\s*la\s*nueva\s*solicitud|new\s*sign-?in\s*request|approve\s*sign-?in|nova\s*solicita[cç][aã]o\s*de\s*login|nouvelle\s*demande\s*de\s*connexion|طلب\s*تسجيل\s*دخول\s*جديد)/i.test(t)
     ) {
         return 'new_login_request';
     }
 
-    // 1. Código de acceso temporal
     if (
         /(c[oó]digo\s*de\s*acceso\s*temporal|acesso\s*tempor[aá]rio|temporary\s*access\s*code|acc[eè]s\s*temporaire|رمز\s*الوصول\s*المؤقت)/i.test(t)
     ) {
         return 'temp_access';
     }
 
-    // 5. Código de verificación
     if (
-        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|c[oó]digo\s*de\s*verifica[cç][aã]o|code\s*de\s*v[eé]rification|رمز\s*التحقق)/i.test(t)
+        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|رمز\s*التحقق)/i.test(t)
     ) {
         return 'verification_code';
     }
 
-    // 2. Código de inicio de sesión
     if (
         /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
     ) {
         return 'signin_code';
     }
 
-    // Nuevo dispositivo genérico
     if (
         /(nuevo\s*dispositivo|new\s*device|novo\s*aparelho|nouvel\s*appareil|جهاز\s*جديد)/i.test(t)
     ) {
