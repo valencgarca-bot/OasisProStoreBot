@@ -159,15 +159,34 @@ function extraerEmailsYUsuarioObjetivo(textoSinComando) {
 }
 
 // =========================================================================
-// 🎯 OPCIONES EN ESPAÑOL Y PERMISOS POR ROL
+// 🎯 OPCIONES RESUMIDAS CON EMOJIS Y PERMISOS POR ROL
 // =========================================================================
 const OPCIONES_CORREO = {
-    signin_code: { label: 'Código de acceso', soloDueno: false },
-    temp_access_code: { label: 'Cód. acceso temporal', soloDueno: false },
-    temp_access_link: { label: 'Enlace acceso temporal', soloDueno: false },
-    reset_password: { label: 'Restablecer contraseña', soloDueno: true },
-    new_device_login: { label: 'Nuevo dispositivo', soloDueno: true },
-    verification_code: { label: 'Código verificación', soloDueno: true }
+    temp_access: {
+        boton: '⏳ Acceso temporal',
+        label: 'Acceso temporal',
+        soloDueno: false
+    },
+    signin_code: {
+        boton: '🔢 Código inicio sesión',
+        label: 'Código inicio sesión',
+        soloDueno: false
+    },
+    new_login_request: {
+        boton: '📲 Nueva solicitud sesión',
+        label: 'Nueva solicitud sesión',
+        soloDueno: false
+    },
+    reset_password: {
+        boton: '🔑 Restablecer contraseña',
+        label: 'Restablecer contraseña',
+        soloDueno: true
+    },
+    verification_code: {
+        boton: '✅ Código verificación',
+        label: 'Código verificación',
+        soloDueno: true
+    }
 };
 
 function usuarioPuedeUsarOpcion(rol, opcionKey) {
@@ -178,7 +197,7 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🧠 CLASIFICACIÓN Y EXTRACCIÓN ESTRICTA POR TIPO DE CORREO
+// 🧠 CLASIFICACIÓN Y EXTRACCIÓN ESTRICTA POR TIPO DE CORREO (CUALQUIER IDIOMA)
 // =========================================================================
 function convertirDigitosOccidentales(str) {
     return String(str || '')
@@ -191,6 +210,13 @@ function unirDigitosEspaciados(str) {
         /(?<!\d)(\d(?:[\s\u00A0\u200B-\u200F\u202A-\u202E]{1,4}\d){3,7})(?!\d)/g,
         m => m.replace(/\D/g, '')
     );
+}
+
+function limpiarPieDePaginaSRC(texto) {
+    return String(texto || '')
+        .replace(/\bSRC\s*:\s*[^\s]+/gi, ' ')
+        .replace(/SRC\s*:\s*[\s\S]*$/i, ' ')
+        .replace(/Netflix\s+Services\s+[A-Za-z0-9.\s]+$/i, ' ');
 }
 
 function enlaceNetflixSeguro(value) {
@@ -229,8 +255,9 @@ function extraerEnlacesDeBotones(html) {
     return resultados;
 }
 
-function extraerCodigosNumericos(textoNormalizado) {
-    const candidatos = textoNormalizado.match(/(?<!\d)\d{4,8}(?!\d)/g) || [];
+function extraerCodigosNumericos(textoCuerpoPrincipal) {
+    const limpio = limpiarPieDePaginaSRC(textoCuerpoPrincipal);
+    const candidatos = limpio.match(/(?<![A-Za-z0-9_#-])\d{4,8}(?![A-Za-z0-9_#-])/g) || [];
     const filtrados = candidatos.filter(num => {
         if (num.length === 4) {
             const n = parseInt(num, 10);
@@ -274,12 +301,6 @@ function detectarTipoCorreoNetflix(textoCombinado) {
         return 'signin_code';
     }
 
-    if (
-        /(nuevo\s*dispositivo|new\s*device|novo\s*aparelho|nouvel\s*appareil|جهاز\s*جديد)/i.test(t)
-    ) {
-        return 'new_device';
-    }
-
     return 'unknown';
 }
 
@@ -299,11 +320,11 @@ function analizarCorreoEstricto(mail, opcionKey) {
     const html = unirDigitosEspaciados(htmlRaw);
     const text = unirDigitosEspaciados(textRaw).replace(/\s+/g, ' ').trim();
     const subject = unirDigitosEspaciados(subjectRaw).replace(/\s+/g, ' ').trim();
-    const todoTexto = `${subject} ${text}`.trim();
+    const cuerpoSinPie = limpiarPieDePaginaSRC(`${subject} ${text}`).trim();
 
-    const tipoCorreo = detectarTipoCorreoNetflix(todoTexto);
+    const tipoCorreo = detectarTipoCorreoNetflix(cuerpoSinPie);
     const enlaces = extraerEnlacesDeBotones(html);
-    const codigos = extraerCodigosNumericos(todoTexto);
+    const codigos = extraerCodigosNumericos(cuerpoSinPie);
 
     // 4. Restablecer contraseña: enlace del botón rojo
     if (opcionKey === 'reset_password') {
@@ -320,48 +341,34 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 3. Nueva solicitud de inicio de sesión / enlace dentro del botón rojo ("Aprobar")
-    if (opcionKey === 'temp_access_link' || opcionKey === 'new_device_login') {
-        if (opcionKey === 'new_device_login' && tipoCorreo === 'new_login_request') {
-            const botonAprobar = enlaces.find(e =>
-                /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
-            ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || enlaces[0];
+    // 3. Nueva solicitud de inicio de sesión: enlace del botón rojo ("Aprobar")
+    if (opcionKey === 'new_login_request') {
+        const botonAprobar = enlaces.find(e =>
+            /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
+        ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || (tipoCorreo === 'new_login_request' ? enlaces[0] : null);
 
-            if (botonAprobar) {
-                return { success: true, code: null, link: botonAprobar.url };
-            }
+        if (botonAprobar) {
+            return { success: true, code: null, link: botonAprobar.url };
         }
-
-        if (opcionKey === 'temp_access_link') {
-            const enlaceTemp = enlaces.find(e =>
-                /travel|household|update-primary-location|temporary|aprobar|approve/i.test(e.url + ' ' + e.label)
-            ) || (tipoCorreo === 'new_login_request' && enlaces[0] ? enlaces[0] : null);
-
-            if (enlaceTemp) {
-                return { success: true, code: null, link: enlaceTemp.url };
-            }
-        }
-
-        if (opcionKey === 'new_device_login' && tipoCorreo === 'new_device') {
-            if (codigos.length > 0) {
-                return { success: true, code: codigos[0], link: null };
-            }
-            return { success: true, code: null, details: text.slice(0, 240) };
-        }
-
         return { success: false };
     }
 
-    // 1. Código de acceso temporal
-    if (opcionKey === 'temp_access_code') {
+    // 1. Acceso temporal (código o enlace si aplica)
+    if (opcionKey === 'temp_access') {
         if (tipoCorreo !== 'temp_access') return { success: false };
         if (codigos.length > 0) {
             return { success: true, code: codigos[0], link: null };
         }
+        const enlaceTemp = enlaces.find(e =>
+            /travel|household|update-primary-location|temporary/i.test(e.url + ' ' + e.label)
+        ) || enlaces[0];
+        if (enlaceTemp) {
+            return { success: true, code: null, link: enlaceTemp.url };
+        }
         return { success: false };
     }
 
-    // 2. Código de inicio de sesión (círculo)
+    // 2. Código inicio sesión
     if (opcionKey === 'signin_code') {
         if (tipoCorreo === 'verification_code' || tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
             return { success: false };
@@ -372,7 +379,7 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 5. Código de verificación (bola)
+    // 5. Código verificación
     if (opcionKey === 'verification_code') {
         if (tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
             return { success: false };
@@ -612,23 +619,22 @@ function responderCallback(callbackQueryId, text = '', showAlert = false) {
 }
 
 // =========================================================================
-// 🎛️ BOTONES EN ESPAÑOL SEGÚN ROL
+// 🎛️ BOTONES RESUMIDOS CON EMOJIS SEGÚN ROL
 // =========================================================================
 function construirTecladoOpciones(rol, email) {
     if (rol === 'OWNER') {
         return {
             inline_keyboard: [
                 [
-                    { text: '🔢 Código de acceso', callback_data: `op|signin_code|${email}` },
-                    { text: '⏳ Cód. acceso temporal', callback_data: `op|temp_access_code|${email}` }
+                    { text: OPCIONES_CORREO.temp_access.boton, callback_data: `op|temp_access|${email}` },
+                    { text: OPCIONES_CORREO.signin_code.boton, callback_data: `op|signin_code|${email}` }
                 ],
                 [
-                    { text: '🔗 Enlace acceso temporal', callback_data: `op|temp_access_link|${email}` },
-                    { text: '🔑 Restablecer contraseña', callback_data: `op|reset_password|${email}` }
+                    { text: OPCIONES_CORREO.new_login_request.boton, callback_data: `op|new_login_request|${email}` },
+                    { text: OPCIONES_CORREO.reset_password.boton, callback_data: `op|reset_password|${email}` }
                 ],
                 [
-                    { text: '📱 Nuevo dispositivo', callback_data: `op|new_device_login|${email}` },
-                    { text: '✅ Código verificación', callback_data: `op|verification_code|${email}` }
+                    { text: OPCIONES_CORREO.verification_code.boton, callback_data: `op|verification_code|${email}` }
                 ]
             ]
         };
@@ -637,11 +643,11 @@ function construirTecladoOpciones(rol, email) {
     return {
         inline_keyboard: [
             [
-                { text: '🔢 Código de acceso', callback_data: `op|signin_code|${email}` },
-                { text: '⏳ Cód. acceso temporal', callback_data: `op|temp_access_code|${email}` }
+                { text: OPCIONES_CORREO.temp_access.boton, callback_data: `op|temp_access|${email}` },
+                { text: OPCIONES_CORREO.signin_code.boton, callback_data: `op|signin_code|${email}` }
             ],
             [
-                { text: '🔗 Enlace acceso temporal', callback_data: `op|temp_access_link|${email}` }
+                { text: OPCIONES_CORREO.new_login_request.boton, callback_data: `op|new_login_request|${email}` }
             ]
         ]
     };
