@@ -142,11 +142,9 @@ function calcularDiasRestantes(vencimientoISO) {
 // 🔎 EXTRACTOR MASIVO DE CORREOS Y @USUARIO (SIN LÍMITE)
 // =========================================================================
 function extraerEmailsYUsuarioObjetivo(textoSinComando) {
-    // Extrae todos los correos electrónicos presentes sin importar espacios, comas o saltos de línea
     const emailsRaw = textoSinComando.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
     const emailsUnicos = [...new Set(emailsRaw.map(e => e.trim().toLowerCase()))];
 
-    // Quita los correos del texto para detectar el @usuario objetivo limpio (puede ir al inicio o al final)
     let textoRestante = textoSinComando;
     for (const em of emailsRaw) {
         textoRestante = textoRestante.split(em).join(' ');
@@ -161,15 +159,15 @@ function extraerEmailsYUsuarioObjetivo(textoSinComando) {
 }
 
 // =========================================================================
-// 🎯 DEFINICIÓN DE LAS 6 OPCIONES Y PERMISOS POR ROL
+// 🎯 OPCIONES EN ESPAÑOL Y PERMISOS POR ROL
 // =========================================================================
 const OPCIONES_CORREO = {
-    signin_code: { label: 'Sign In Code', soloDueno: false },
-    temp_access_code: { label: 'Temporary Access Code', soloDueno: false },
-    temp_access_link: { label: 'Temporary Access Link', soloDueno: false },
-    reset_password: { label: 'Reset Password', soloDueno: true },
-    new_device_login: { label: 'New Device Login', soloDueno: true },
-    verification_code: { label: 'Verification Code', soloDueno: true }
+    signin_code: { label: 'Código de acceso', soloDueno: false },
+    temp_access_code: { label: 'Cód. acceso temporal', soloDueno: false },
+    temp_access_link: { label: 'Enlace acceso temporal', soloDueno: false },
+    reset_password: { label: 'Restablecer contraseña', soloDueno: true },
+    new_device_login: { label: 'Nuevo dispositivo', soloDueno: true },
+    verification_code: { label: 'Código verificación', soloDueno: true }
 };
 
 function usuarioPuedeUsarOpcion(rol, opcionKey) {
@@ -180,8 +178,21 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🌐 EXTRACCIÓN MULTILINGÜE DE CÓDIGOS Y ENLACES EN GMAIL (IMAP)
+// 🌐 EXTRACCIÓN UNIVERSAL (CUALQUIER IDIOMA Y FORMATO) EN GMAIL (IMAP)
 // =========================================================================
+function convertirDigitosOccidentales(str) {
+    return String(str || '')
+        .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 1632))
+        .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 1776));
+}
+
+function unirDigitosEspaciados(str) {
+    // Convierte secuencias como "0 8 3 5" o "1 2 3 4 5 6" en "0835" / "123456"
+    return convertirDigitosOccidentales(str).replace(/(?<!\d)(\d(?:[\s\u00A0\u200B-\u200F\u202A-\u202E]{1,3}\d){3,7})(?!\d)/g, (m) =>
+        m.replace(/\D/g, '')
+    );
+}
+
 function enlaceNetflixSeguro(value) {
     try {
         const u = new URL(value);
@@ -192,64 +203,74 @@ function enlaceNetflixSeguro(value) {
     }
 }
 
-function analizarCorreoMultilingue(mail, opcionKey) {
+function extraerCodigosNumericos(textoNormalizado) {
+    // Evita coincidir años o códigos postales obvios si hay códigos de 4 a 8 dígitos
+    const candidatos = textoNormalizado.match(/(?<!\d)\d{4,8}(?!\d)/g) || [];
+    const filtrados = candidatos.filter(num => {
+        if (num.length === 4) {
+            const n = parseInt(num, 10);
+            if (n >= 1990 && n <= 2035) return false;
+        }
+        return true;
+    });
+    return filtrados.length ? filtrados : candidatos;
+}
+
+function analizarCorreoUniversal(mail, opcionKey) {
     if (!mail) return { success: false };
 
-    const received = new Date(mail.date).getTime();
-    if (!Number.isFinite(received) || received < Date.now() - 15 * 60000 || received > Date.now() + 60000) {
-        return { success: false };
-    }
-
+    // Verificar remitente oficial de Netflix
     const sender = (mail.from && mail.from.value) || [];
     if (!sender.some(x => /@(?:[a-z0-9-]+\.)*netflix\.com$/i.test(x.address || ''))) {
         return { success: false };
     }
 
-    const subject = String(mail.subject || '').toLowerCase();
-    const html = String(mail.html || '');
-    const text = (mail.text || html.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
-    const contenidoLower = `${subject} ${text}`.toLowerCase();
+    // Verificar antigüedad (últimos 30 minutos para cubrir diferencias horarias en cabeceras)
+    const received = new Date(mail.date).getTime();
+    if (Number.isFinite(received) && received < Date.now() - 30 * 60000) {
+        return { success: false };
+    }
+
+    const html = unirDigitosEspaciados(String(mail.html || ''));
+    const rawText = mail.text || html.replace(/<[^>]*>/g, ' ');
+    const text = unirDigitosEspaciados(rawText).replace(/\s+/g, ' ').trim();
 
     const urls = (html + '\n' + text).match(/https:\/\/[^\s"'<>]+/gi) || [];
     const enlacesLimpios = urls
         .map(x => enlaceNetflixSeguro(x.replace(/&amp;/g, '&')))
         .filter(Boolean);
 
-    if (opcionKey === 'signin_code') {
-        const match4o6 = text.match(/\b(\d{4}|\d{6})\b/);
-        if (match4o6) return { success: true, code: match4o6[1], link: null };
-    }
+    const codigos = extraerCodigosNumericos(text);
 
-    if (opcionKey === 'temp_access_code') {
-        const match4o6 = text.match(/\b(\d{4,6})\b/);
-        const linkTemp = enlacesLimpios.find(u => /travel|household|update-primary-location|temporary/i.test(u)) || null;
-        if (match4o6 || linkTemp) {
-            return { success: true, code: match4o6 ? match4o6[1] : null, link: linkTemp };
+    if (opcionKey === 'signin_code' || opcionKey === 'temp_access_code' || opcionKey === 'verification_code' || opcionKey === 'new_device_login') {
+        if (codigos.length > 0) {
+            return {
+                success: true,
+                code: codigos[0],
+                link: opcionKey === 'temp_access_code'
+                    ? (enlacesLimpios.find(u => /travel|household|update-primary-location|temporary|verify|code/i.test(u)) || null)
+                    : null
+            };
+        }
+        if (opcionKey === 'new_device_login' && text.length > 0) {
+            return { success: true, code: null, details: text.slice(0, 260) };
         }
     }
 
     if (opcionKey === 'temp_access_link') {
-        const linkTemp = enlacesLimpios.find(u => /travel|household|update-primary-location|temporary|verify/i.test(u));
+        const linkTemp = enlacesLimpios.find(u => /travel|household|update-primary-location|temporary|verify|login|account/i.test(u))
+            || enlacesLimpios[0]
+            || null;
         if (linkTemp) return { success: true, code: null, link: linkTemp };
+        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
     }
 
     if (opcionKey === 'reset_password') {
-        const linkReset = enlacesLimpios.find(u => /password|loginhelp|reset/i.test(u));
+        const linkReset = enlacesLimpios.find(u => /password|loginhelp|reset|account/i.test(u))
+            || enlacesLimpios[0]
+            || null;
         if (linkReset) return { success: true, code: null, link: linkReset };
-    }
-
-    if (opcionKey === 'new_device_login') {
-        const esNuevoDispositivo = /(new device|nuevo dispositivo|novo aparelho|nouvel appareil|nuevo inicio|sign-in|iniciaste sesión|iniciou sessão|connexion)/i.test(contenidoLower);
-        if (esNuevoDispositivo) {
-            const matchCode = text.match(/\b(\d{4,6})\b/);
-            const infoSnippet = text.slice(0, 260).trim();
-            return { success: true, code: matchCode ? matchCode[1] : null, details: infoSnippet };
-        }
-    }
-
-    if (opcionKey === 'verification_code') {
-        const matchCode = text.match(/\b(\d{4,6})\b/);
-        if (matchCode) return { success: true, code: matchCode[1], link: null };
+        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
     }
 
     return { success: false };
@@ -291,10 +312,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
             return dateB !== dateA ? dateB - dateA : b.attributes.uid - a.attributes.uid;
         });
 
-        for (const candidate of results.slice(0, 8)) {
-            const received = new Date(candidate.attributes.date).getTime();
-            if (Number.isFinite(received) && received < Date.now() - 15 * 60000) continue;
-
+        for (const candidate of results.slice(0, 12)) {
             const fetched = await connection.search([['UID', candidate.attributes.uid]], {
                 bodies: [''],
                 struct: true
@@ -305,7 +323,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
             if (!part) continue;
 
             const parsed = await simpleParser(part.body);
-            const extraido = analizarCorreoMultilingue(parsed, opcionKey);
+            const extraido = analizarCorreoUniversal(parsed, opcionKey);
             if (extraido.success) return extraido;
         }
 
@@ -317,7 +335,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
     }
 }
 
-async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 50) {
+async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 45) {
     const fin = Date.now() + maxSegundos * 1000;
     while (Date.now() < fin) {
         try {
@@ -326,8 +344,8 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 50)
         } catch (err) {
             console.error('⚠️ Error IMAP:', err.message);
         }
-        if (Date.now() + 5000 >= fin) break;
-        await new Promise(r => setTimeout(r, 5000));
+        if (Date.now() + 4000 >= fin) break;
+        await new Promise(r => setTimeout(r, 4000));
     }
     return { success: false, error: 'No se encontró un mensaje reciente para esa opción en Gmail.' };
 }
@@ -398,7 +416,7 @@ async function validarAccesoACorreo(usuario, email) {
 }
 
 // =========================================================================
-// 🤖 TELEGRAM BOT API (CON ENVÍO LARGO AUTOMÁTICO SIN LÍMITE DE CARACTERES)
+// 🤖 TELEGRAM BOT API
 // =========================================================================
 function tgApi(method, bodyObj = null) {
     return new Promise((resolve, reject) => {
@@ -443,7 +461,6 @@ function enviarMensaje(chatId, text, replyMarkup = null) {
     return tgApi('sendMessage', payload);
 }
 
-// Divide textos muy largos (ej. 1000 cuentas o resultados masivos) en bloques seguros para Telegram
 async function enviarMensajeLargo(chatId, encabezado, lineas, pie = '') {
     const MAX_LEN = 3600;
     let bloque = encabezado ? `${encabezado}\n\n` : '';
@@ -485,23 +502,23 @@ function responderCallback(callbackQueryId, text = '', showAlert = false) {
 }
 
 // =========================================================================
-// 🎛️ CONSTRUCCIÓN DE BOTONES SEGÚN ROL
+// 🎛️ BOTONES EN ESPAÑOL SEGÚN ROL
 // =========================================================================
 function construirTecladoOpciones(rol, email) {
     if (rol === 'OWNER') {
         return {
             inline_keyboard: [
                 [
-                    { text: '🔢 Sign In Code', callback_data: `op|signin_code|${email}` },
-                    { text: '⏳ Temporary Access Code', callback_data: `op|temp_access_code|${email}` }
+                    { text: '🔢 Código de acceso', callback_data: `op|signin_code|${email}` },
+                    { text: '⏳ Cód. acceso temporal', callback_data: `op|temp_access_code|${email}` }
                 ],
                 [
-                    { text: '🔗 Temporary Access Link', callback_data: `op|temp_access_link|${email}` },
-                    { text: '🔑 Reset Password', callback_data: `op|reset_password|${email}` }
+                    { text: '🔗 Enlace acceso temporal', callback_data: `op|temp_access_link|${email}` },
+                    { text: '🔑 Restablecer contraseña', callback_data: `op|reset_password|${email}` }
                 ],
                 [
-                    { text: '📱 New Device Login', callback_data: `op|new_device_login|${email}` },
-                    { text: '✅ Verification Code', callback_data: `op|verification_code|${email}` }
+                    { text: '📱 Nuevo dispositivo', callback_data: `op|new_device_login|${email}` },
+                    { text: '✅ Código verificación', callback_data: `op|verification_code|${email}` }
                 ]
             ]
         };
@@ -509,9 +526,13 @@ function construirTecladoOpciones(rol, email) {
 
     return {
         inline_keyboard: [
-            [{ text: '🔢 Sign In Code', callback_data: `op|signin_code|${email}` }],
-            [{ text: '⏳ Temporary Access Code', callback_data: `op|temp_access_code|${email}` }],
-            [{ text: '🔗 Temporary Access Link', callback_data: `op|temp_access_link|${email}` }]
+            [
+                { text: '🔢 Código de acceso', callback_data: `op|signin_code|${email}` },
+                { text: '⏳ Cód. acceso temporal', callback_data: `op|temp_access_code|${email}` }
+            ],
+            [
+                { text: '🔗 Enlace acceso temporal', callback_data: `op|temp_access_link|${email}` }
+            ]
         ]
     };
 }
@@ -525,7 +546,7 @@ function botonReintentar(opcionKey, email) {
 }
 
 // =========================================================================
-// 🔔 SISTEMA AUTOMÁTICO DE ALERTAS DE RENOVACIÓN (2 DÍAS ANTES Y VENCIMIENTO)
+// 🔔 SISTEMA AUTOMÁTICO DE ALERTAS DE RENOVACIÓN
 // =========================================================================
 async function notificarATodosLosDuenos(mensaje) {
     const duenos = await dbAll(`SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND telegram_id IS NOT NULL`);
@@ -548,7 +569,7 @@ async function verificarVencimientosYAlertas() {
                     `- Correo: <code>${reg.email}</code>\n` +
                     `- Faltan: <b>2 días</b> (Vence: ${isoADMY(reg.fecha_vencimiento)})\n` +
                     `- Estado: <b>Pendiente de renovación.</b>\n\n` +
-                    `Para renovar por 30 días más usa:\n<code>/renovar ${reg.email} @${reg.asignado_a}</code>`;
+                    `Para renovar por 30 días más usa:\n<code>/renovar @${reg.asignado_a} ${reg.email}</code>`;
 
                 await notificarATodosLosDuenos(msgAlerta);
                 await dbRun(`UPDATE correos_asignados SET alerta_2dias_enviada = 1 WHERE id = ?`, [reg.id]);
@@ -608,7 +629,7 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
         `⏳ <b>Buscando en Gmail...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    const res = await buscarEnGmailConEspera(email, opcionKey, 50);
+    const res = await buscarEnGmailConEspera(email, opcionKey, 45);
     const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
     await dbRun(
@@ -656,9 +677,6 @@ async function manejarMensaje(msg) {
         return enviarMensaje(chatId, `⛔ Acceso denegado para <b>@${username}</b>. Solicita alta al administrador.`);
     }
 
-    // ---------------------------------------------------------------------
-    // PANEL / MENÚ DE AYUDA SEGÚN ROL
-    // ---------------------------------------------------------------------
     if (cmd === '/start' || cmd === '/ayuda' || cmd === '/panel') {
         if (usuario.rol === 'OWNER') {
             return enviarMensaje(
@@ -674,8 +692,7 @@ async function manejarMensaje(msg) {
                 `• <code>/asignar @usuario correo1@gmail.com correo2@gmail.com ...</code>\n` +
                 `• <code>/renovar @usuario correo1@gmail.com correo2@gmail.com ...</code>\n` +
                 `• <code>/quitar @usuario correo1@gmail.com correo2@gmail.com ...</code>\n` +
-                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver todas las cuentas\n\n` +
-                `<i>(Puedes pegar cientos de correos juntos separados por espacio o salto de línea; @usuario puede ir al inicio o al final).</i>`
+                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver todas las cuentas`
             );
         }
 
@@ -690,8 +707,7 @@ async function manejarMensaje(msg) {
                 `• <code>/eliminar_cliente @usuario</code> — Desactivar uno de tus clientes\n` +
                 `• <code>/asignar @tu_cliente correo1@gmail.com correo2@gmail.com ...</code>\n` +
                 `• <code>/quitar @tu_cliente correo1@gmail.com correo2@gmail.com ...</code>\n` +
-                `• <code>/mis_correos</code> — Ver todos tus correos activos y vencimientos\n\n` +
-                `Envía un correo autorizado para consultar códigos.`
+                `• <code>/mis_correos</code> — Ver todos tus correos activos y vencimientos`
             );
         }
 
@@ -704,9 +720,6 @@ async function manejarMensaje(msg) {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // COMANDOS EXCLUSIVOS DE DUEÑO (OWNER)
-    // ---------------------------------------------------------------------
     if (cmd === '/crear_subadmin') {
         if (usuario.rol !== 'OWNER') {
             return enviarMensaje(chatId, '⛔ Solo el Dueño puede crear segundos administradores.');
@@ -747,19 +760,13 @@ async function manejarMensaje(msg) {
         return enviarMensajeLargo(chatId, `👥 <b>Usuarios del sistema (${rows.length}):</b>`, lineas);
     }
 
-    // ---------------------------------------------------------------------
-    // RENOVAR MASIVO SIN LÍMITE (/renovar @usuario correo1 correo2 ...)
-    // ---------------------------------------------------------------------
     if (cmd === '/renovar') {
         if (usuario.rol !== 'OWNER') {
             return enviarMensaje(chatId, '⛔ Solo el Dueño puede renovar cuentas de 30 días.');
         }
         const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(restoTexto);
         if (!emails.length || !usuarioObjetivo) {
-            return enviarMensaje(
-                chatId,
-                'Uso: <code>/renovar @usuario correo1@gmail.com correo2@gmail.com ...</code>\n(Puedes pegar todos los correos que quieras sin límite).'
-            );
+            return enviarMensaje(chatId, 'Uso: <code>/renovar @usuario correo1@gmail.com correo2@gmail.com ...</code>');
         }
 
         const ciclo = calcularCiclo30Dias();
@@ -788,9 +795,6 @@ async function manejarMensaje(msg) {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // QUITAR MASIVO SIN LÍMITE (/quitar @usuario correo1 correo2 ...)
-    // ---------------------------------------------------------------------
     if (cmd === '/quitar') {
         if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
             return enviarMensaje(chatId, '⛔ No tienes permiso para quitar correos.');
@@ -798,13 +802,9 @@ async function manejarMensaje(msg) {
 
         const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(restoTexto);
         if (!emails.length || !usuarioObjetivo) {
-            return enviarMensaje(
-                chatId,
-                'Uso: <code>/quitar @usuario correo1@gmail.com correo2@gmail.com ...</code>\n(Puedes pegar mil correos juntos sin límite).'
-            );
+            return enviarMensaje(chatId, 'Uso: <code>/quitar @usuario correo1@gmail.com correo2@gmail.com ...</code>');
         }
 
-        // Si es SUBADMIN, verificar que el objetivo sea un cliente creado por él
         if (usuario.rol === 'SUBADMIN') {
             const cliente = await dbGet(
                 `SELECT id FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT' AND LOWER(creado_por) = ?`,
@@ -837,9 +837,6 @@ async function manejarMensaje(msg) {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // VER TODAS LAS CUENTAS SIN LÍMITE (/cuentas o /cuentas @usuario)
-    // ---------------------------------------------------------------------
     if (cmd === '/cuentas') {
         if (usuario.rol !== 'OWNER') {
             return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todas las cuentas asignadas.');
@@ -867,9 +864,6 @@ async function manejarMensaje(msg) {
         return enviarMensajeLargo(chatId, titulo, lineas);
     }
 
-    // ---------------------------------------------------------------------
-    // CREAR CLIENTE (PERMITIDO PARA OWNER Y SUBADMIN)
-    // ---------------------------------------------------------------------
     if (cmd === '/crear_cliente') {
         if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
             return enviarMensaje(chatId, '⛔ No tienes permiso para crear clientes.');
@@ -895,9 +889,6 @@ async function manejarMensaje(msg) {
         return enviarMensaje(chatId, `✅ Cliente <b>@${objetivo}</b> creado bajo tu administración.`);
     }
 
-    // ---------------------------------------------------------------------
-    // GESTIÓN PROPIA DE SEGUNDOS ADMINISTRADORES
-    // ---------------------------------------------------------------------
     if (cmd === '/mis_clientes') {
         if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') {
             return enviarMensaje(chatId, '⛔ No tienes permiso para esta consulta.');
@@ -928,9 +919,6 @@ async function manejarMensaje(msg) {
         return enviarMensaje(chatId, `🚫 Cliente <b>@${objetivo}</b> desactivado.`);
     }
 
-    // ---------------------------------------------------------------------
-    // ASIGNAR MASIVO SIN LÍMITE (/asignar @usuario correo1 correo2 ...)
-    // ---------------------------------------------------------------------
     if (cmd === '/asignar') {
         if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
             return enviarMensaje(chatId, '⛔ No tienes permiso para asignar correos.');
@@ -938,10 +926,7 @@ async function manejarMensaje(msg) {
 
         const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(restoTexto);
         if (!emails.length || !usuarioObjetivo) {
-            return enviarMensaje(
-                chatId,
-                'Uso: <code>/asignar @usuario correo1@gmail.com correo2@gmail.com ...</code>\n(Puedes pegar todos los correos que quieras sin límite).'
-            );
+            return enviarMensaje(chatId, 'Uso: <code>/asignar @usuario correo1@gmail.com correo2@gmail.com ...</code>');
         }
 
         const userDestino = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND activo = 1`, [usuarioObjetivo]);
@@ -985,7 +970,6 @@ async function manejarMensaje(msg) {
             );
         }
 
-        // Si es OWNER: asigna todos los correos sin límite por 30 días
         const ciclo = calcularCiclo30Dias();
         for (const email of emails) {
             await dbRun(
@@ -1013,9 +997,6 @@ async function manejarMensaje(msg) {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // VER MIS CORREOS ASIGNADOS SIN LÍMITE
-    // ---------------------------------------------------------------------
     if (cmd === '/mis_correos') {
         const rows = await dbAll(
             `SELECT * FROM correos_asignados WHERE LOWER(asignado_a) = ? ORDER BY fecha_vencimiento ASC`,
@@ -1033,9 +1014,6 @@ async function manejarMensaje(msg) {
         return enviarMensajeLargo(chatId, `📧 <b>Tus correos autorizados (${rows.length}):</b>`, lineas);
     }
 
-    // ---------------------------------------------------------------------
-    // CONSULTA DIRECTA ENVIANDO UN CORREO ELECTRÓNICO
-    // ---------------------------------------------------------------------
     const matchEmail = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
     if (matchEmail) {
         const email = matchEmail[0].toLowerCase();
