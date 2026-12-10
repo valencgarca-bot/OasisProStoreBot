@@ -1,0 +1,13 @@
+{
+  "name": "oasis-pro-store-bot",
+  "version": "1.0.0",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "imap-simple": "^5.1.0",
+    "mailparser": "^3.7.1",
+    "sqlite3": "^5.1.7"
+  }
+}
