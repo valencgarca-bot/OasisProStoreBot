@@ -172,35 +172,35 @@ const OPCIONES_CORREO = {
     temp_access: {
         boton: '⏳ Acceso temporal',
         label: 'Acceso temporal',
-        soloDueno: false
+        soloAdmin: false
     },
     signin_code: {
         boton: '🔢 Código inicio sesión',
         label: 'Código inicio sesión',
-        soloDueno: false
+        soloAdmin: false
     },
     new_login_request: {
         boton: '📲 Nueva solicitud sesión',
         label: 'Nueva solicitud sesión',
-        soloDueno: false
+        soloAdmin: false
     },
     reset_password: {
         boton: '🔑 Restablecer contraseña',
         label: 'Restablecer contraseña',
-        soloDueno: true
+        soloAdmin: true
     },
     verification_code: {
         boton: '✅ Código verificación',
         label: 'Código verificación',
-        soloDueno: true
+        soloAdmin: true
     }
 };
 
 function usuarioPuedeUsarOpcion(rol, opcionKey) {
     const op = OPCIONES_CORREO[opcionKey];
     if (!op) return false;
-    if (rol === 'OWNER') return true;
-    return !op.soloDueno;
+    if (rol === 'OWNER' || rol === 'SUBADMIN') return true;
+    return !op.soloAdmin;
 }
 
 // =========================================================================
@@ -624,7 +624,7 @@ function responderCallback(callbackQueryId, text = '', showAlert = false) {
 // 🎛️ BOTONES RESUMIDOS CON EMOJIS SEGÚN ROL
 // =========================================================================
 function construirTecladoOpciones(rol, email) {
-    if (rol === 'OWNER') {
+    if (rol === 'OWNER' || rol === 'SUBADMIN') {
         return {
             inline_keyboard: [
                 [
@@ -908,7 +908,7 @@ async function manejarMensaje(msg) {
             `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
             `- Correos renovados: <b>${renovados}</b>\n` +
             `- No encontrados en ese usuario: <b>${noEncontrados}</b>\n` +
-            `- Fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
+            `- Nueva fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
             `- Duración: <b>30 días</b>\n` +
             `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>\n\n` +
             `━━━━━━━━━━━━━━━━━━━━\n` +
