@@ -21,7 +21,7 @@ const GMAIL_USER = process.env.GMAIL_USER || 'darciogarces@gmail.com';
 const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
 
 // =========================================================================
-// 💾 BASE DE DATOS SQLITE
+// 💾 BASE DE DATOS SQLITE (SEGURA CON O SIN DISCO EN RENDER)
 // =========================================================================
 const useRenderDisk = process.env.RENDER && fs.existsSync('/var/data');
 const dbDirectory = useRenderDisk ? '/var/data' : __dirname;
@@ -178,7 +178,7 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🌐 EXTRACCIÓN UNIVERSAL (CUALQUIER IDIOMA Y FORMATO) EN GMAIL (IMAP)
+// 🧠 LÓGICA DE EXTRACCIÓN MULTILINGÜE EN GMAIL (IMAP)
 // =========================================================================
 function convertirDigitosOccidentales(str) {
     return String(str || '')
@@ -187,9 +187,9 @@ function convertirDigitosOccidentales(str) {
 }
 
 function unirDigitosEspaciados(str) {
-    // Convierte secuencias como "0 8 3 5" o "1 2 3 4 5 6" en "0835" / "123456"
-    return convertirDigitosOccidentales(str).replace(/(?<!\d)(\d(?:[\s\u00A0\u200B-\u200F\u202A-\u202E]{1,3}\d){3,7})(?!\d)/g, (m) =>
-        m.replace(/\D/g, '')
+    return convertirDigitosOccidentales(str).replace(
+        /(?<!\d)(\d(?:[\s\u00A0\u200B-\u200F\u202A-\u202E]{1,3}\d){3,7})(?!\d)/g,
+        m => m.replace(/\D/g, '')
     );
 }
 
@@ -204,7 +204,6 @@ function enlaceNetflixSeguro(value) {
 }
 
 function extraerCodigosNumericos(textoNormalizado) {
-    // Evita coincidir años o códigos postales obvios si hay códigos de 4 a 8 dígitos
     const candidatos = textoNormalizado.match(/(?<!\d)\d{4,8}(?!\d)/g) || [];
     const filtrados = candidatos.filter(num => {
         if (num.length === 4) {
@@ -216,33 +215,37 @@ function extraerCodigosNumericos(textoNormalizado) {
     return filtrados.length ? filtrados : candidatos;
 }
 
-function analizarCorreoUniversal(mail, opcionKey) {
+function analizarCorreoConLogica(mail, opcionKey) {
     if (!mail) return { success: false };
 
-    // Verificar remitente oficial de Netflix
     const sender = (mail.from && mail.from.value) || [];
-    if (!sender.some(x => /@(?:[a-z0-9-]+\.)*netflix\.com$/i.test(x.address || ''))) {
+    const esNetflix = sender.some(x => /@(?:[a-z0-9-]+\.)*netflix\.com$/i.test(x.address || ''));
+    const subjectRaw = String(mail.subject || '');
+    const htmlRaw = String(mail.html || '');
+    const textRaw = mail.text || htmlRaw.replace(/<[^>]*>/g, ' ');
+
+    if (!esNetflix && !/netflix/i.test(`${subjectRaw} ${textRaw}`)) {
         return { success: false };
     }
 
-    // Verificar antigüedad (últimos 30 minutos para cubrir diferencias horarias en cabeceras)
-    const received = new Date(mail.date).getTime();
-    if (Number.isFinite(received) && received < Date.now() - 30 * 60000) {
-        return { success: false };
-    }
-
-    const html = unirDigitosEspaciados(String(mail.html || ''));
-    const rawText = mail.text || html.replace(/<[^>]*>/g, ' ');
-    const text = unirDigitosEspaciados(rawText).replace(/\s+/g, ' ').trim();
+    const html = unirDigitosEspaciados(htmlRaw);
+    const text = unirDigitosEspaciados(textRaw).replace(/\s+/g, ' ').trim();
+    const subject = unirDigitosEspaciados(subjectRaw).replace(/\s+/g, ' ').trim();
+    const todoTexto = `${subject} ${text}`.trim();
 
     const urls = (html + '\n' + text).match(/https:\/\/[^\s"'<>]+/gi) || [];
     const enlacesLimpios = urls
         .map(x => enlaceNetflixSeguro(x.replace(/&amp;/g, '&')))
         .filter(Boolean);
 
-    const codigos = extraerCodigosNumericos(text);
+    const codigos = extraerCodigosNumericos(todoTexto);
 
-    if (opcionKey === 'signin_code' || opcionKey === 'temp_access_code' || opcionKey === 'verification_code' || opcionKey === 'new_device_login') {
+    if (
+        opcionKey === 'signin_code' ||
+        opcionKey === 'temp_access_code' ||
+        opcionKey === 'verification_code' ||
+        opcionKey === 'new_device_login'
+    ) {
         if (codigos.length > 0) {
             return {
                 success: true,
@@ -252,8 +255,8 @@ function analizarCorreoUniversal(mail, opcionKey) {
                     : null
             };
         }
-        if (opcionKey === 'new_device_login' && text.length > 0) {
-            return { success: true, code: null, details: text.slice(0, 260) };
+        if (opcionKey === 'new_device_login' && todoTexto.length > 0) {
+            return { success: true, code: null, details: todoTexto.slice(0, 260) };
         }
     }
 
@@ -312,7 +315,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
             return dateB !== dateA ? dateB - dateA : b.attributes.uid - a.attributes.uid;
         });
 
-        for (const candidate of results.slice(0, 12)) {
+        for (const candidate of results.slice(0, 15)) {
             const fetched = await connection.search([['UID', candidate.attributes.uid]], {
                 bodies: [''],
                 struct: true
@@ -323,7 +326,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
             if (!part) continue;
 
             const parsed = await simpleParser(part.body);
-            const extraido = analizarCorreoUniversal(parsed, opcionKey);
+            const extraido = analizarCorreoConLogica(parsed, opcionKey);
             if (extraido.success) return extraido;
         }
 
@@ -347,7 +350,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 45)
         if (Date.now() + 4000 >= fin) break;
         await new Promise(r => setTimeout(r, 4000));
     }
-    return { success: false, error: 'No se encontró un mensaje reciente para esa opción en Gmail.' };
+    return { success: false, error: 'No se encontró un código o enlace en los correos revisados.' };
 }
 
 // =========================================================================
