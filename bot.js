@@ -1,26 +1,37 @@
 const https = require('https');
+const fs = require('fs');
 const imaps = require('imap-simple');
 const { simpleParser } = require('mailparser');
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 
 // =========================================================================
-// ⚙️ CONFIGURACIÓN DEL BOT, ADMIN Y TU CORREO GMAIL
+// ⚙️ CONFIGURACIÓN PRINCIPAL - OASIS PROSTORE
 // =========================================================================
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8NuI46rdSRdEOIMWnuzkU';
-const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'netflixaccesocomplemx').replace(/^@/, '').toLowerCase();
 
+// Dueños principales con control total
+const OWNERS_DEFAULT = ['netflixaccesocomplemx', 'oasisprostore'];
+const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || '')
+    .split(',')
+    .map(u => u.replace(/^@/, '').trim().toLowerCase())
+    .filter(Boolean);
+const ALL_OWNERS = [...new Set([...OWNERS_DEFAULT, ...EXTRA_OWNERS])];
+
+// Correo Gmail donde llegan los códigos
 const GMAIL_USER = process.env.GMAIL_USER || 'darciogarces@gmail.com';
 const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
 
 // =========================================================================
-// 💾 BASE DE DATOS LIGERA (USUARIOS AUTORIZADOS E HISTORIAL)
+// 💾 BASE DE DATOS SQLITE (SEGURA PARA RENDER CON O SIN DISCO)
 // =========================================================================
-const dbDirectory = process.env.RENDER ? '/var/data' : __dirname;
-const dbPath = path.resolve(dbDirectory, 'codigos_gmail_bot.db');
+const useRenderDisk = process.env.RENDER && fs.existsSync('/var/data');
+const dbDirectory = useRenderDisk ? '/var/data' : __dirname;
+const dbPath = path.resolve(dbDirectory, 'oasis_prostore.db');
+
 const db = new sqlite3.Database(dbPath, (err) => {
     if (err) console.error('❌ Error SQLite:', err.message);
-    else console.log('💾 Base de datos lista en:', dbPath);
+    else console.log('💾 Base de datos OASIS PROSTORE lista en:', dbPath);
 });
 
 const dbGet = (sql, params = []) => new Promise((resolve, reject) => {
@@ -36,30 +47,145 @@ const dbRun = (sql, params = []) => new Promise((resolve, reject) => {
 });
 
 db.serialize(() => {
+    // 1. Tabla de Usuarios con jerarquía de roles: OWNER | SUBADMIN | CLIENT
     db.run(`
-        CREATE TABLE IF NOT EXISTS usuarios_autorizados (
+        CREATE TABLE IF NOT EXISTS usuarios (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
+            telegram_id INTEGER,
+            rol TEXT NOT NULL DEFAULT 'CLIENT',
+            creado_por TEXT,
             activo INTEGER DEFAULT 1,
-            creado_en DATETIME DEFAULT (datetime('now', 'localtime'))
+            fecha_creacion DATETIME DEFAULT (datetime('now', 'localtime'))
         )
     `);
+
+    // 2. Tabla de Correos de Netflix asignados con control de 30 días
     db.run(`
-        CREATE TABLE IF NOT EXISTS historial_codigos (
+        CREATE TABLE IF NOT EXISTS correos_asignados (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            telegram_id INTEGER,
+            email TEXT NOT NULL,
+            asignado_a TEXT NOT NULL,
+            asignado_por TEXT NOT NULL,
+            fecha_compra TEXT NOT NULL,
+            fecha_vencimiento TEXT NOT NULL,
+            estado TEXT DEFAULT 'ACTIVO',
+            alerta_2dias_enviada INTEGER DEFAULT 0,
+            alerta_vencido_enviada INTEGER DEFAULT 0,
+            UNIQUE(email, asignado_a)
+        )
+    `);
+
+    // 3. Historial de consultas
+    db.run(`
+        CREATE TABLE IF NOT EXISTS historial_consultas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT,
             email_consultado TEXT,
-            tipo_codigo TEXT,
+            opcion TEXT,
             resultado TEXT,
             fecha DATETIME DEFAULT (datetime('now', 'localtime'))
         )
     `);
-    db.run(`INSERT OR IGNORE INTO usuarios_autorizados (username, activo) VALUES (?, 1)`, [ADMIN_USERNAME]);
+
+    // Registrar automáticamente a los Dueños (@netflixaccesocomplemx y @OASISPROSTORE)
+    for (const owner of ALL_OWNERS) {
+        db.run(
+            `INSERT INTO usuarios (username, rol, creado_por, activo)
+             VALUES (?, 'OWNER', 'SYSTEM', 1)
+             ON CONFLICT(username) DO UPDATE SET rol = 'OWNER', activo = 1`,
+            [owner]
+        );
+    }
 });
 
 // =========================================================================
-// 📧 BÚSQUEDA EXCLUSIVA DE CÓDIGOS EN TU GMAIL (IMAP)
+// 📅 UTILIDADES DE FECHAS (CICLO DE 30 DÍAS Y FORMATO DD/MM/AAAA)
+// =========================================================================
+function obtenerFechaActualColombia() {
+    // Ajuste horario UTC-5 (Colombia / México Centro)
+    const now = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    return now;
+}
+
+function formatearFechaDMY(dateObj) {
+    const d = String(dateObj.getUTCDate()).padStart(2, '0');
+    const m = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
+    const y = dateObj.getUTCFullYear();
+    return `${d}/${m}/${y}`;
+}
+
+function formatearFechaISO(dateObj) {
+    const d = String(dateObj.getUTCDate()).padStart(2, '0');
+    const m = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
+    const y = dateObj.getUTCFullYear();
+    return `${y}-${m}-${d}`;
+}
+
+function calcularCiclo30Dias() {
+    const inicio = obtenerFechaActualColombia();
+    const fin = new Date(inicio.getTime() + 30 * 24 * 60 * 60 * 1000);
+    return {
+        compraISO: formatearFechaISO(inicio),
+        vencimientoISO: formatearFechaISO(fin),
+        compraDMY: formatearFechaDMY(inicio),
+        vencimientoDMY: formatearFechaDMY(fin)
+    };
+}
+
+function isoADMY(isoStr) {
+    if (!isoStr || !isoStr.includes('-')) return isoStr;
+    const [y, m, d] = isoStr.split('-');
+    return `${d}/${m}/${y}`;
+}
+
+function calcularDiasRestantes(vencimientoISO) {
+    const hoyStr = formatearFechaISO(obtenerFechaActualColombia());
+    const hoyMs = Date.parse(`${hoyStr}T00:00:00Z`);
+    const vencMs = Date.parse(`${vencimientoISO}T00:00:00Z`);
+    return Math.round((vencMs - hoyMs) / (24 * 60 * 60 * 1000));
+}
+
+// =========================================================================
+// 🎯 DEFINICIÓN DE LAS 6 OPCIONES Y PERMISOS POR ROL
+// =========================================================================
+const OPCIONES_CORREO = {
+    signin_code: {
+        label: 'Sign In Code',
+        soloDueno: false
+    },
+    temp_access_code: {
+        label: 'Temporary Access Code',
+        soloDueno: false
+    },
+    temp_access_link: {
+        label: 'Temporary Access Link',
+        soloDueno: false
+    },
+    reset_password: {
+        label: 'Reset Password',
+        soloDueno: true
+    },
+    new_device_login: {
+        label: 'New Device Login',
+        soloDueno: true
+    },
+    verification_code: {
+        label: 'Verification Code',
+        soloDueno: true
+    }
+};
+
+function usuarioPuedeUsarOpcion(rol, opcionKey) {
+    const op = OPCIONES_CORREO[opcionKey];
+    if (!op) return false;
+    if (rol === 'OWNER') return true;
+    // Clientes y segundos administradores solo acceden a las 3 opciones permitidas
+    return !op.soloDueno;
+}
+
+// =========================================================================
+// 🌐 EXTRACCIÓN MULTILINGÜE DE CÓDIGOS Y ENLACES EN GMAIL (IMAP)
 // =========================================================================
 function enlaceNetflixSeguro(value) {
     try {
@@ -71,47 +197,84 @@ function enlaceNetflixSeguro(value) {
     }
 }
 
-function extraerCodigoDeCorreo(mail, tipo) {
+function analizarCorreoMultilingue(mail, opcionKey) {
     if (!mail) return { success: false };
 
+    // Validar que el correo sea reciente (últimos 15 minutos)
     const received = new Date(mail.date).getTime();
-    if (!Number.isFinite(received) || received < Date.now() - 10 * 60000 || received > Date.now() + 60000) {
+    if (!Number.isFinite(received) || received < Date.now() - 15 * 60000 || received > Date.now() + 60000) {
         return { success: false };
     }
 
+    // Validar remitente oficial de Netflix
     const sender = (mail.from && mail.from.value) || [];
     if (!sender.some(x => /@(?:[a-z0-9-]+\.)*netflix\.com$/i.test(x.address || ''))) {
         return { success: false };
     }
 
+    const subject = String(mail.subject || '').toLowerCase();
     const html = String(mail.html || '');
-    const text = mail.text || html.replace(/<[^>]*>/g, ' ');
-    let code = null;
-    let link = null;
+    const text = (mail.text || html.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ');
+    const contenidoLower = `${subject} ${text}`.toLowerCase();
 
-    if (tipo !== 'reset_link') {
-        const pattern = tipo === 'signin_6digit'
-            ? /\b(\d{6})\b/
-            : tipo === 'signin_4digit'
-                ? /\b(\d{4})\b/
-                : /\b(\d{4,6})\b/;
-        const match = text.match(pattern);
-        if (match) code = match[1];
+    // Extraer enlaces seguros de Netflix
+    const urls = (html + '\n' + text).match(/https:\/\/[^\s"'<>]+/gi) || [];
+    const enlacesLimpios = urls
+        .map(x => enlaceNetflixSeguro(x.replace(/&amp;/g, '&')))
+        .filter(Boolean);
+
+    // 1. Sign In Code (código de inicio de sesión - 4 o 6 dígitos)
+    if (opcionKey === 'signin_code') {
+        const match4o6 = text.match(/\b(\d{4}|\d{6})\b/);
+        if (match4o6) return { success: true, code: match4o6[1], link: null };
     }
 
-    if (tipo === 'household' || tipo === 'reset_link') {
-        const urls = (html + '\n' + text).match(/https:\/\/[^\s"'<>]+/gi) || [];
-        link = urls
-            .map(x => enlaceNetflixSeguro(x.replace(/&amp;/g, '&')))
-            .find(x => x && (tipo === 'reset_link'
-                ? /password|loginhelp/i
-                : /travel|household|update-primary-location/i).test(x)) || null;
+    // 2. Temporary Access Code (código de acceso temporal / hogar / viaje)
+    if (opcionKey === 'temp_access_code') {
+        const match4o6 = text.match(/\b(\d{4,6})\b/);
+        const linkTemp = enlacesLimpios.find(u => /travel|household|update-primary-location|temporary/i.test(u)) || null;
+        if (match4o6 || linkTemp) {
+            return { success: true, code: match4o6 ? match4o6[1] : null, link: linkTemp };
+        }
     }
 
-    return { success: !!(code || link), code, link };
+    // 3. Temporary Access Link (enlace de acceso temporal / actualizar hogar / viaje)
+    if (opcionKey === 'temp_access_link') {
+        const linkTemp = enlacesLimpios.find(u => /travel|household|update-primary-location|temporary|verify/i.test(u));
+        if (linkTemp) return { success: true, code: null, link: linkTemp };
+    }
+
+    // 4. Reset Password (restablecer contraseña - multilingüe)
+    if (opcionKey === 'reset_password') {
+        const linkReset = enlacesLimpios.find(u => /password|loginhelp|reset/i.test(u));
+        if (linkReset) return { success: true, code: null, link: linkReset };
+    }
+
+    // 5. New Device Login (inicio de sesión en nuevo dispositivo - multilingüe)
+    if (opcionKey === 'new_device_login') {
+        const esNuevoDispositivo = /(new device|nuevo dispositivo|novo aparelho|nouvel appareil|nuevo inicio|sign-in|iniciaste sesión|iniciou sessão|connexion)/i.test(contenidoLower);
+        if (esNuevoDispositivo) {
+            const matchCode = text.match(/\b(\d{4,6})\b/);
+            // Extraer resumen limpio de ubicación/dispositivo si viene en el texto
+            const infoSnippet = text.slice(0, 260).trim();
+            return {
+                success: true,
+                code: matchCode ? matchCode[1] : null,
+                details: infoSnippet
+            };
+        }
+    }
+
+    // 6. Verification Code (código de verificación general - 4 a 6 dígitos)
+    if (opcionKey === 'verification_code') {
+        const matchCode = text.match(/\b(\d{4,6})\b/);
+        if (matchCode) return { success: true, code: matchCode[1], link: null };
+    }
+
+    return { success: false };
 }
 
-async function revisarGmailUnaVez(correoCuenta, tipo) {
+async function revisarGmailUnaVez(correoCuenta, opcionKey) {
     const config = {
         imap: {
             user: GMAIL_USER,
@@ -149,7 +312,7 @@ async function revisarGmailUnaVez(correoCuenta, tipo) {
 
         for (const candidate of results.slice(0, 8)) {
             const received = new Date(candidate.attributes.date).getTime();
-            if (Number.isFinite(received) && received < Date.now() - 10 * 60000) continue;
+            if (Number.isFinite(received) && received < Date.now() - 15 * 60000) continue;
 
             const fetched = await connection.search([['UID', candidate.attributes.uid]], {
                 bodies: [''],
@@ -161,7 +324,7 @@ async function revisarGmailUnaVez(correoCuenta, tipo) {
             if (!part) continue;
 
             const parsed = await simpleParser(part.body);
-            const extraido = extraerCodigoDeCorreo(parsed, tipo);
+            const extraido = analizarCorreoMultilingue(parsed, opcionKey);
             if (extraido.success) return extraido;
         }
 
@@ -173,41 +336,86 @@ async function revisarGmailUnaVez(correoCuenta, tipo) {
     }
 }
 
-async function buscarCodigoEnGmailConEspera(correoCuenta, tipo, maxSegundos = 55) {
+async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 50) {
     const fin = Date.now() + maxSegundos * 1000;
     while (Date.now() < fin) {
         try {
-            const res = await revisarGmailUnaVez(correoCuenta, tipo);
+            const res = await revisarGmailUnaVez(correoCuenta, opcionKey);
             if (res.success) return res;
         } catch (err) {
             console.error('⚠️ Error IMAP:', err.message);
         }
         if (Date.now() + 5000 >= fin) break;
-        await new Promise((r) => setTimeout(r, 5000));
+        await new Promise(r => setTimeout(r, 5000));
     }
-    return { success: false, error: 'No se encontró ningún código reciente en tu Gmail.' };
+    return { success: false, error: 'No se encontró un mensaje reciente para esa opción en Gmail.' };
 }
 
 // =========================================================================
-// 🔐 PERMISOS POR @USUARIO DE TELEGRAM
+// 🔐 CONTROL DE USUARIOS, PERMISOS Y CORREOS AUTORIZADOS (BACKEND)
 // =========================================================================
 function normalizarUsername(username) {
     return (username || '').toString().replace(/^@/, '').trim().toLowerCase();
 }
 
-function esAdminTelegram(username) {
-    return normalizarUsername(username) === ADMIN_USERNAME;
+function esDueno(username) {
+    return ALL_OWNERS.includes(normalizarUsername(username));
 }
 
-async function estaAutorizado(username) {
+async function obtenerUsuarioDB(username, telegramId = null) {
     const limpio = normalizarUsername(username);
-    if (!limpio) return false;
-    if (limpio === ADMIN_USERNAME) return true;
-    const row = await dbGet(
-        `SELECT id FROM usuarios_autorizados WHERE LOWER(username) = ? AND activo = 1`,
-        [limpio]
+    if (!limpio) return null;
+
+    if (esDueno(limpio)) {
+        await dbRun(
+            `INSERT INTO usuarios (username, telegram_id, rol, creado_por, activo)
+             VALUES (?, ?, 'OWNER', 'SYSTEM', 1)
+             ON CONFLICT(username) DO UPDATE SET
+                rol = 'OWNER',
+                activo = 1,
+                telegram_id = COALESCE(excluded.telegram_id, usuarios.telegram_id)`,
+            [limpio, telegramId]
+        );
+    } else if (telegramId) {
+        await dbRun(
+            `UPDATE usuarios SET telegram_id = ? WHERE LOWER(username) = ?`,
+            [telegramId, limpio]
+        );
+    }
+
+    return dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND activo = 1`, [limpio]);
+}
+
+async function validarAccesoACorreo(usuario, email) {
+    const emailLimpio = email.trim().toLowerCase();
+
+    // El Dueño tiene control total sobre cualquier correo
+    if (usuario.rol === 'OWNER') {
+        return { permitido: true };
+    }
+
+    // Verificar si el usuario tiene el correo asignado directamente y vigente
+    const directo = await dbGet(
+        `SELECT * FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
+        [emailLimpio, usuario.username.toLowerCase()]
     );
-    return !!row;
+
+    if (!directo) {
+        return {
+            permitido: false,
+            motivo: '⛔ <b>Acceso denegado:</b> Este correo no está asignado ni autorizado para tu usuario.'
+        };
+    }
+
+    const diasRestantes = calcularDiasRestantes(directo.fecha_vencimiento);
+    if (diasRestantes < 0 || directo.estado === 'VENCIDO') {
+        return {
+            permitido: false,
+            motivo: `⚠️ <b>Cuenta vencida:</b> El período de 30 días de <code>${emailLimpio}</code> venció el <b>${isoADMY(directo.fecha_vencimiento)}</b>. Solicita renovación al dueño.`
+        };
+    }
+
+    return { permitido: true, registro: directo, diasRestantes };
 }
 
 // =========================================================================
@@ -262,73 +470,172 @@ function editarMensaje(chatId, messageId, text, replyMarkup = null) {
     return tgApi('editMessageText', payload);
 }
 
-function responderCallback(callbackQueryId, text = '') {
-    return tgApi('answerCallbackQuery', { callback_query_id: callbackQueryId, text });
+function responderCallback(callbackQueryId, text = '', showAlert = false) {
+    return tgApi('answerCallbackQuery', {
+        callback_query_id: callbackQueryId,
+        text,
+        show_alert: showAlert
+    });
 }
 
-const TIPOS_CODIGO = {
-    signin_6digit: '🔢 Código 6 dígitos',
-    signin_4digit: '📺 Código 4 dígitos (TV)',
-    household: '🏠 Hogar / Viaje',
-    reset_link: '🔑 Restablecer contraseña'
-};
-
-function menuTipos(email) {
-    return {
-        inline_keyboard: [
-            [
-                { text: '🔢 Cód. 6 dígitos', callback_data: `tipo|signin_6digit|${email}` },
-                { text: '📺 Cód. 4 dígitos', callback_data: `tipo|signin_4digit|${email}` }
-            ],
-            [
-                { text: '🏠 Hogar / Viaje', callback_data: `tipo|household|${email}` },
-                { text: '🔑 Contraseña', callback_data: `tipo|reset_link|${email}` }
+// =========================================================================
+// 🎛️ CONSTRUCCIÓN DE BOTONES SEGÚN ROL
+// =========================================================================
+function construirTecladoOpciones(rol, email) {
+    if (rol === 'OWNER') {
+        // El dueño visualiza las 6 opciones completas
+        return {
+            inline_keyboard: [
+                [
+                    { text: '🔢 Sign In Code', callback_data: `op|signin_code|${email}` },
+                    { text: '⏳ Temporary Access Code', callback_data: `op|temp_access_code|${email}` }
+                ],
+                [
+                    { text: '🔗 Temporary Access Link', callback_data: `op|temp_access_link|${email}` },
+                    { text: '🔑 Reset Password', callback_data: `op|reset_password|${email}` }
+                ],
+                [
+                    { text: '📱 New Device Login', callback_data: `op|new_device_login|${email}` },
+                    { text: '✅ Verification Code', callback_data: `op|verification_code|${email}` }
+                ]
             ]
-        ]
-    };
-}
+        };
+    }
 
-function botonRepetir(codeType, email) {
+    // Clientes y segundos administradores solo visualizan las 3 opciones autorizadas
     return {
         inline_keyboard: [
-            [{ text: '🔄 Buscar de nuevo', callback_data: `tipo|${codeType}|${email}` }]
+            [{ text: '🔢 Sign In Code', callback_data: `op|signin_code|${email}` }],
+            [{ text: '⏳ Temporary Access Code', callback_data: `op|temp_access_code|${email}` }],
+            [{ text: '🔗 Temporary Access Link', callback_data: `op|temp_access_link|${email}` }]
         ]
     };
 }
 
-async function ejecutarConsulta(chatId, messageId, fromUser, email, codeType) {
-    const etiqueta = TIPOS_CODIGO[codeType] || codeType;
-    const uname = normalizarUsername(fromUser.username) || String(fromUser.id);
+function botonReintentar(opcionKey, email) {
+    return {
+        inline_keyboard: [
+            [{ text: '🔄 Consultar de nuevo', callback_data: `op|${opcionKey}|${email}` }]
+        ]
+    };
+}
 
+// =========================================================================
+// 🔔 SISTEMA AUTOMÁTICO DE ALERTAS DE RENOVACIÓN (2 DÍAS ANTES Y VENCIMIENTO)
+// =========================================================================
+async function notificarATodosLosDuenos(mensaje) {
+    const duenos = await dbAll(`SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND telegram_id IS NOT NULL`);
+    for (const d of duenos) {
+        await enviarMensaje(d.telegram_id, mensaje).catch(() => {});
+    }
+}
+
+async function verificarVencimientosYAlertas() {
+    try {
+        const registros = await dbAll(`SELECT * FROM correos_asignados WHERE estado != 'REVOCADO'`);
+
+        for (const reg of registros) {
+            const dias = calcularDiasRestantes(reg.fecha_vencimiento);
+
+            // Alerta cuando falten exactamente 2 días
+            if (dias === 2 && reg.alerta_2dias_enviada === 0) {
+                const msgAlerta =
+                    `⚠️ <b>CUENTA PRÓXIMA A VENCER</b>\n` +
+                    `- Administrador / Usuario: <b>@${reg.asignado_a}</b>\n` +
+                    `- Correo: <code>${reg.email}</code>\n` +
+                    `- Faltan: <b>2 días</b> (Vence: ${isoADMY(reg.fecha_vencimiento)})\n` +
+                    `- Estado: <b>Pendiente de renovación.</b>\n\n` +
+                    `Para renovar por 30 días más usa:\n<code>/renovar ${reg.email} @${reg.asignado_a}</code>`;
+
+                await notificarATodosLosDuenos(msgAlerta);
+                await dbRun(`UPDATE correos_asignados SET alerta_2dias_enviada = 1 WHERE id = ?`, [reg.id]);
+            }
+
+            // Notificación automática si llegó la fecha y no renovó
+            if (dias < 0 && reg.alerta_vencido_enviada === 0) {
+                const msgVencido =
+                    `🚨 <b>CUENTA VENCIDA SIN RENOVAR</b>\n` +
+                    `- Administrador / Usuario: <b>@${reg.asignado_a}</b>\n` +
+                    `- Correo: <code>${reg.email}</code>\n` +
+                    `- Venció el: <b>${isoADMY(reg.fecha_vencimiento)}</b>\n` +
+                    `- Estado: <b>Bloqueada automáticamente hasta renovación.</b>`;
+
+                await notificarATodosLosDuenos(msgVencido);
+                await dbRun(
+                    `UPDATE correos_asignados SET estado = 'VENCIDO', alerta_vencido_enviada = 1 WHERE id = ?`,
+                    [reg.id]
+                );
+            }
+        }
+    } catch (err) {
+        console.error('⚠️ Error revisando vencimientos:', err.message);
+    }
+}
+
+// Revisar vencimientos al iniciar y cada 30 minutos
+setTimeout(verificarVencimientosYAlertas, 5000);
+setInterval(verificarVencimientosYAlertas, 30 * 60 * 1000);
+
+// =========================================================================
+// ⚙️ EJECUCIÓN DE CONSULTA DE CÓDIGO (VALIDANDO PERMISOS EN BACKEND)
+// =========================================================================
+async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcionKey) {
+    const username = normalizarUsername(fromUser.username);
+    const usuario = await obtenerUsuarioDB(username, fromUser.id);
+
+    if (!usuario) {
+        return editarMensaje(chatId, messageId, '⛔ No tienes acceso autorizado en OASIS PROSTORE.');
+    }
+
+    // Validación estricta de permiso de opción en backend
+    if (!usuarioPuedeUsarOpcion(usuario.rol, opcionKey)) {
+        return editarMensaje(
+            chatId,
+            messageId,
+            '⛔ <b>Permiso denegado:</b> No tienes autorización para usar esta opción.'
+        );
+    }
+
+    // Validación estricta de propiedad/vigencia del correo en backend
+    const accesoCorreo = await validarAccesoACorreo(usuario, email);
+    if (!accesoCorreo.permitido) {
+        return editarMensaje(chatId, messageId, accesoCorreo.motivo);
+    }
+
+    const etiqueta = OPCIONES_CORREO[opcionKey].label;
     await editarMensaje(
         chatId,
         messageId,
-        `⏳ <b>Buscando en Gmail...</b>\n📧 Correo: <code>${email}</code>\n📌 Tipo: <b>${etiqueta}</b>`
+        `⏳ <b>Buscando en Gmail...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    const res = await buscarCodigoEnGmailConEspera(email, codeType, 55);
-    const resultadoTexto = res.success ? (res.code || res.link) : 'SIN_RESULTADO';
+    const res = await buscarEnGmailConEspera(email, opcionKey, 50);
+    const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
     await dbRun(
-        `INSERT INTO historial_codigos (telegram_id, username, email_consultado, tipo_codigo, resultado) VALUES (?, ?, ?, ?, ?)`,
-        [fromUser.id, uname, email, codeType, resultadoTexto]
+        `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+        [usuario.username, email, opcionKey, resultadoLog]
     ).catch(() => {});
 
     if (res.success) {
-        let msg = `✅ <b>Código encontrado</b>\n📧 Correo: <code>${email}</code>\n📌 Tipo: <b>${etiqueta}</b>\n\n`;
-        if (res.code) msg += `🔑 Código: <code>${res.code}</code>\n`;
-        if (res.link) msg += `🔗 Enlace: ${res.link}\n`;
-        await editarMensaje(chatId, messageId, msg, botonRepetir(codeType, email));
+        let salida = `✅ <b>Resultado encontrado</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>\n\n`;
+        if (res.code) salida += `🔑 Código: <code>${res.code}</code>\n`;
+        if (res.link) salida += `🔗 Enlace: ${res.link}\n`;
+        if (res.details) salida += `ℹ️ Detalle: <i>${res.details}</i>\n`;
+        await editarMensaje(chatId, messageId, salida, botonReintentar(opcionKey, email));
     } else {
         await editarMensaje(
             chatId,
             messageId,
-            `⚠️ <b>Sin resultado</b>\n📧 Correo: <code>${email}</code>\n📌 Tipo: <b>${etiqueta}</b>\n\n${res.error}`,
-            botonRepetir(codeType, email)
+            `⚠️ <b>Sin resultado</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>\n\n${res.error}`,
+            botonReintentar(opcionKey, email)
         );
     }
 }
 
+// =========================================================================
+// 📩 MANEJO DE COMANDOS Y MENSAJES DE TELEGRAM
+// =========================================================================
 async function manejarMensaje(msg) {
     if (!msg || !msg.text) return;
 
@@ -336,74 +643,361 @@ async function manejarMensaje(msg) {
     const fromUser = msg.from || {};
     const username = normalizarUsername(fromUser.username);
     const texto = msg.text.trim();
+    const partes = texto.split(/\s+/);
+    const cmd = partes[0].toLowerCase();
 
     if (!username) {
-        return enviarMensaje(chatId, '⚠️ Debes tener un <b>@usuario</b> en Telegram para usar este bot.');
+        return enviarMensaje(chatId, '⚠️ Debes tener un <b>@usuario</b> configurado en Telegram para acceder.');
     }
 
-    if (!(await estaAutorizado(username))) {
-        return enviarMensaje(chatId, `⛔ No tienes acceso autorizado (<b>@${username}</b>).`);
+    const usuario = await obtenerUsuarioDB(username, fromUser.id);
+    if (!usuario) {
+        return enviarMensaje(chatId, `⛔ Acceso denegado para <b>@${username}</b>. Solicita alta al administrador.`);
     }
 
-    const esAdmin = esAdminTelegram(username);
-
-    if (texto.toLowerCase().startsWith('/activar ')) {
-        if (!esAdmin) return enviarMensaje(chatId, '⛔ Solo el administrador puede activar usuarios.');
-        const objetivo = normalizarUsername(texto.split(/\s+/)[1]);
-        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/activar @usuario</code>');
-        await dbRun(
-            `INSERT INTO usuarios_autorizados (username, activo) VALUES (?, 1)
-             ON CONFLICT(username) DO UPDATE SET activo = 1`,
-            [objetivo]
-        );
-        return enviarMensaje(chatId, `✅ Usuario <b>@${objetivo}</b> activado.`);
-    }
-
-    if (texto.toLowerCase().startsWith('/desactivar ')) {
-        if (!esAdmin) return enviarMensaje(chatId, '⛔ Solo el administrador puede desactivar usuarios.');
-        const objetivo = normalizarUsername(texto.split(/\s+/)[1]);
-        if (!objetivo || objetivo === ADMIN_USERNAME) {
-            return enviarMensaje(chatId, '⚠️ No puedes desactivar al administrador principal.');
+    // ---------------------------------------------------------------------
+    // PANEL / MENÚ DE AYUDA SEGÚN ROL
+    // ---------------------------------------------------------------------
+    if (cmd === '/start' || cmd === '/ayuda' || cmd === '/panel') {
+        if (usuario.rol === 'OWNER') {
+            return enviarMensaje(
+                chatId,
+                `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
+                `Bienvenido, <b>@${usuario.username}</b>\n\n` +
+                `<b>1. Gestión de Administradores y Usuarios:</b>\n` +
+                `• <code>/crear_subadmin @usuario</code> — Crea segundo administrador\n` +
+                `• <code>/crear_cliente @usuario</code> — Crea cliente directo\n` +
+                `• <code>/eliminar_usuario @usuario</code> — Desactiva usuario\n` +
+                `• <code>/usuarios</code> — Lista todos los usuarios y roles\n\n` +
+                `<b>2. Control de Correos Netflix (30 días):</b>\n` +
+                `• <code>/asignar correo@gmail.com @usuario</code> — Asigna por 30 días\n` +
+                `• <code>/renovar correo@gmail.com @usuario</code> — Renueva +30 días\n` +
+                `• <code>/quitar correo@gmail.com @usuario</code> — Revoca acceso\n` +
+                `• <code>/cuentas</code> — Ver cuentas, fechas y vencimientos\n\n` +
+                `<b>3. Consultar Códigos:</b>\n` +
+                `Envía directamente cualquier correo de Netflix para ver las <b>6 opciones</b>.`
+            );
         }
-        await dbRun(`UPDATE usuarios_autorizados SET activo = 0 WHERE LOWER(username) = ?`, [objetivo]);
+
+        if (usuario.rol === 'SUBADMIN') {
+            return enviarMensaje(
+                chatId,
+                `🛡️ <b>PANEL SEGUNDO ADMINISTRADOR – OASIS PROSTORE</b>\n` +
+                `Usuario: <b>@${usuario.username}</b>\n\n` +
+                `<b>Tus funciones permitidas:</b>\n` +
+                `• <code>/crear_cliente @usuario</code> — Crear tu propio cliente\n` +
+                `• <code>/mis_clientes</code> — Ver tus clientes creados\n` +
+                `• <code>/eliminar_cliente @usuario</code> — Desactivar uno de tus clientes\n` +
+                `• <code>/asignar correo@gmail.com @tu_cliente</code> — Asignar un correo que tú tengas autorizado\n` +
+                `• <code>/mis_correos</code> — Ver tus correos activos y vencimientos\n\n` +
+                `Envía un correo autorizado para consultar códigos.`
+            );
+        }
+
+        return enviarMensaje(
+            chatId,
+            `👤 <b>OASIS PROSTORE – CLIENTE</b>\n` +
+            `Usuario: <b>@${usuario.username}</b>\n\n` +
+            `• Envía el <b>correo de Netflix</b> autorizado para obtener tu código.\n` +
+            `• Usa <code>/mis_correos</code> para ver tus correos activos y vencimientos.`
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // COMANDOS EXCLUSIVOS DE DUEÑO (OWNER)
+    // ---------------------------------------------------------------------
+    if (cmd === '/crear_subadmin') {
+        if (usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede crear segundos administradores.');
+        }
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/crear_subadmin @usuario</code>');
+        if (esDueno(objetivo)) return enviarMensaje(chatId, '⚠️ Ese usuario ya es Dueño.');
+
+        await dbRun(
+            `INSERT INTO usuarios (username, rol, creado_por, activo)
+             VALUES (?, 'SUBADMIN', ?, 1)
+             ON CONFLICT(username) DO UPDATE SET rol = 'SUBADMIN', creado_por = ?, activo = 1`,
+            [objetivo, usuario.username, usuario.username]
+        );
+        return enviarMensaje(chatId, `✅ Segundo administrador <b>@${objetivo}</b> creado correctamente.`);
+    }
+
+    if (cmd === '/eliminar_usuario') {
+        if (usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede eliminar usuarios generales.');
+        }
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo || esDueno(objetivo)) {
+            return enviarMensaje(chatId, '⚠️ No puedes eliminar a un Dueño.');
+        }
+        await dbRun(`UPDATE usuarios SET activo = 0 WHERE LOWER(username) = ?`, [objetivo]);
         return enviarMensaje(chatId, `🚫 Usuario <b>@${objetivo}</b> desactivado.`);
     }
 
-    if (texto.toLowerCase() === '/usuarios') {
-        if (!esAdmin) return enviarMensaje(chatId, '⛔ Solo el administrador puede ver los usuarios.');
-        const rows = await dbAll(`SELECT username, activo FROM usuarios_autorizados ORDER BY id ASC`);
-        const lista = rows.map(r => `• @${r.username} (${r.activo ? 'Activo' : 'Inactivo'})`).join('\n') || 'Vacía';
-        return enviarMensaje(chatId, `👥 <b>Usuarios autorizados:</b>\n${lista}`);
-    }
-
-    if (texto.toLowerCase() === '/start' || texto.toLowerCase() === '/ayuda') {
-        let ayuda =
-            `🤖 <b>Bot de Códigos (Gmail)</b>\n` +
-            `Usuario: <b>@${username}</b> ${esAdmin ? '(👑 Admin activo)' : ''}\n\n` +
-            `Envía el <b>correo electrónico</b> de la cuenta y elige el código que necesitas.`;
-
-        if (esAdmin) {
-            ayuda += `\n\n<b>Comandos Admin:</b>\n` +
-                `• <code>/activar @usuario</code>\n` +
-                `• <code>/desactivar @usuario</code>\n` +
-                `• <code>/usuarios</code>`;
+    if (cmd === '/usuarios') {
+        if (usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todos los usuarios.');
         }
-        return enviarMensaje(chatId, ayuda);
+        const rows = await dbAll(`SELECT username, rol, creado_por, activo FROM usuarios ORDER BY id ASC`);
+        const lista = rows.map(r =>
+            `• <b>@${r.username}</b> | Rol: <code>${r.rol}</code> | Creado por: @${r.creado_por || 'SYSTEM'} | ${r.activo ? '✅' : '🚫'}`
+        ).join('\n');
+        return enviarMensaje(chatId, `👥 <b>Usuarios del sistema:</b>\n\n${lista}`);
     }
 
-    const matchEmail = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-    if (matchEmail) {
-        const email = matchEmail[0].toLowerCase();
+    if (cmd === '/renovar') {
+        if (usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede renovar cuentas de 30 días.');
+        }
+        const email = (partes[1] || '').toLowerCase();
+        const objetivo = normalizarUsername(partes[2]);
+        if (!email.includes('@') || !objetivo) {
+            return enviarMensaje(chatId, 'Uso: <code>/renovar correo@gmail.com @usuario</code>');
+        }
+
+        const ciclo = calcularCiclo30Dias();
+        const resUpd = await dbRun(
+            `UPDATE correos_asignados
+             SET fecha_compra = ?, fecha_vencimiento = ?, estado = 'ACTIVO', alerta_2dias_enviada = 0, alerta_vencido_enviada = 0
+             WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
+            [ciclo.compraISO, ciclo.vencimientoISO, email, objetivo]
+        );
+
+        if (!resUpd.changes) {
+            return enviarMensaje(chatId, `⚠️ No se encontró el correo <code>${email}</code> asignado a <b>@${objetivo}</b>.`);
+        }
+
         return enviarMensaje(
             chatId,
-            `📧 Correo: <code>${email}</code>\nSelecciona qué código quieres extraer:`,
-            menuTipos(email)
+            `🔄 <b>CUENTA RENOVADA (30 DÍAS)</b>\n` +
+            `- Administrador / Usuario: <b>@${objetivo}</b>\n` +
+            `- Correo: <code>${email}</code>\n` +
+            `- Nueva fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
+            `- Duración: <b>30 días</b>\n` +
+            `- Nueva fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>`
         );
     }
 
-    return enviarMensaje(chatId, '✉️ Envíame el <b>correo electrónico</b> para buscar su código en Gmail.');
+    if (cmd === '/quitar') {
+        if (usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede revocar correos.');
+        }
+        const email = (partes[1] || '').toLowerCase();
+        const objetivo = normalizarUsername(partes[2]);
+        if (!email.includes('@') || !objetivo) {
+            return enviarMensaje(chatId, 'Uso: <code>/quitar correo@gmail.com @usuario</code>');
+        }
+        await dbRun(
+            `DELETE FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
+            [email, objetivo]
+        );
+        return enviarMensaje(chatId, `🗑️ Correo <code>${email}</code> retirado de <b>@${objetivo}</b>.`);
+    }
+
+    if (cmd === '/cuentas') {
+        if (usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todas las cuentas asignadas.');
+        }
+        const rows = await dbAll(`SELECT * FROM correos_asignados ORDER BY fecha_vencimiento ASC`);
+        if (!rows.length) return enviarMensaje(chatId, '📭 No hay correos asignados aún.');
+
+        const lista = rows.map(r => {
+            const dias = calcularDiasRestantes(r.fecha_vencimiento);
+            const estadoTxt = dias < 0 ? '🔴 VENCIDA' : dias <= 2 ? `⚠️ Vence en ${dias}d` : `🟢 ${dias}d restantes`;
+            return `• <code>${r.email}</code> → <b>@${r.asignado_a}</b>\n  Compra: ${isoADMY(r.fecha_compra)} | Vence: <b>${isoADMY(r.fecha_vencimiento)}</b> (${estadoTxt})`;
+        }).join('\n\n');
+
+        return enviarMensaje(chatId, `📋 <b>CONTROL DE CORREOS (30 DÍAS):</b>\n\n${lista}`);
+    }
+
+    // ---------------------------------------------------------------------
+    // CREAR CLIENTE (PERMITIDO PARA OWNER Y SUBADMIN)
+    // ---------------------------------------------------------------------
+    if (cmd === '/crear_cliente') {
+        if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+            return enviarMensaje(chatId, '⛔ No tienes permiso para crear clientes.');
+        }
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/crear_cliente @usuario</code>');
+        if (esDueno(objetivo)) return enviarMensaje(chatId, '⚠️ No puedes modificar un usuario Dueño.');
+
+        const existente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ?`, [objetivo]);
+        if (existente && existente.rol === 'SUBADMIN') {
+            return enviarMensaje(chatId, '⚠️ Ese usuario ya es Segundo Administrador.');
+        }
+        if (existente && usuario.rol === 'SUBADMIN' && existente.creado_por !== usuario.username && existente.activo === 1) {
+            return enviarMensaje(chatId, '⛔ Ese cliente pertenece a otro administrador.');
+        }
+
+        await dbRun(
+            `INSERT INTO usuarios (username, rol, creado_por, activo)
+             VALUES (?, 'CLIENT', ?, 1)
+             ON CONFLICT(username) DO UPDATE SET rol = 'CLIENT', creado_por = ?, activo = 1`,
+            [objetivo, usuario.username, usuario.username]
+        );
+        return enviarMensaje(chatId, `✅ Cliente <b>@${objetivo}</b> creado bajo tu administración.`);
+    }
+
+    // ---------------------------------------------------------------------
+    // GESTIÓN PROPIA DE SEGUNDOS ADMINISTRADORES
+    // ---------------------------------------------------------------------
+    if (cmd === '/mis_clientes') {
+        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ No tienes permiso para esta consulta.');
+        }
+        const rows = await dbAll(
+            `SELECT username, activo, fecha_creacion FROM usuarios WHERE LOWER(creado_por) = ? AND rol = 'CLIENT'`,
+            [usuario.username]
+        );
+        if (!rows.length) return enviarMensaje(chatId, '📭 Aún no has creado clientes.');
+        const lista = rows.map(r => `• <b>@${r.username}</b> (${r.activo ? 'Activo' : 'Inactivo'})`).join('\n');
+        return enviarMensaje(chatId, `👥 <b>Tus clientes creados:</b>\n\n${lista}`);
+    }
+
+    if (cmd === '/eliminar_cliente') {
+        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') {
+            return enviarMensaje(chatId, '⛔ No tienes permiso.');
+        }
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/eliminar_cliente @usuario</code>');
+
+        const cliente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT'`, [objetivo]);
+        if (!cliente) return enviarMensaje(chatId, '⚠️ Cliente no encontrado.');
+        if (usuario.rol === 'SUBADMIN' && cliente.creado_por !== usuario.username) {
+            return enviarMensaje(chatId, '⛔ Solo puedes eliminar los clientes que tú mismo creaste.');
+        }
+
+        await dbRun(`UPDATE usuarios SET activo = 0 WHERE id = ?`, [cliente.id]);
+        return enviarMensaje(chatId, `🚫 Cliente <b>@${objetivo}</b> desactivado.`);
+    }
+
+    // ---------------------------------------------------------------------
+    // ASIGNAR CORREO (OWNER ASIGNA CUALQUIERA; SUBADMIN SOLO LOS QUE POSEE)
+    // ---------------------------------------------------------------------
+    if (cmd === '/asignar') {
+        if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+            return enviarMensaje(chatId, '⛔ No tienes permiso para asignar correos.');
+        }
+
+        const email = (partes[1] || '').toLowerCase();
+        const objetivo = normalizarUsername(partes[2]);
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !objetivo) {
+            return enviarMensaje(chatId, 'Uso: <code>/asignar correo@gmail.com @usuario</code>');
+        }
+
+        const userDestino = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND activo = 1`, [objetivo]);
+        if (!userDestino) {
+            return enviarMensaje(chatId, `⚠️ El usuario <b>@${objetivo}</b> no existe o está inactivo. Créalo primero.`);
+        }
+
+        // Si es SUBADMIN: solo puede asignar a SUS propios clientes y solo correos que el Dueño le haya asignado a él
+        if (usuario.rol === 'SUBADMIN') {
+            if (userDestino.rol !== 'CLIENT' || userDestino.creado_por !== usuario.username) {
+                return enviarMensaje(chatId, '⛔ Solo puedes asignar correos a los clientes creados por ti.');
+            }
+            const accesoPropio = await validarAccesoACorreo(usuario, email);
+            if (!accesoPropio.permitido) {
+                return enviarMensaje(chatId, '⛔ <b>Bloqueado:</b> No puedes asignar un correo que el Dueño no te haya autorizado.');
+            }
+
+            await dbRun(
+                `INSERT INTO correos_asignados (email, asignado_a, asignado_por, fecha_compra, fecha_vencimiento, estado)
+                 VALUES (?, ?, ?, ?, ?, 'ACTIVO')
+                 ON CONFLICT(email, asignado_a) DO UPDATE SET
+                    fecha_compra = excluded.fecha_compra,
+                    fecha_vencimiento = excluded.fecha_vencimiento,
+                    estado = 'ACTIVO'`,
+                [email, objetivo, usuario.username, accesoPropio.registro.fecha_compra, accesoPropio.registro.fecha_vencimiento]
+            );
+
+            return enviarMensaje(
+                chatId,
+                `✅ Correo <code>${email}</code> asignado a tu cliente <b>@${objetivo}</b>.\n` +
+                `📅 Vencimiento heredado: <b>${isoADMY(accesoPropio.registro.fecha_vencimiento)}</b>`
+            );
+        }
+
+        // Si es OWNER: crea ciclo automático de 30 días
+        const ciclo = calcularCiclo30Dias();
+        await dbRun(
+            `INSERT INTO correos_asignados (email, asignado_a, asignado_por, fecha_compra, fecha_vencimiento, estado, alerta_2dias_enviada, alerta_vencido_enviada)
+             VALUES (?, ?, ?, ?, ?, 'ACTIVO', 0, 0)
+             ON CONFLICT(email, asignado_a) DO UPDATE SET
+                asignado_por = excluded.asignado_por,
+                fecha_compra = excluded.fecha_compra,
+                fecha_vencimiento = excluded.fecha_vencimiento,
+                estado = 'ACTIVO',
+                alerta_2dias_enviada = 0,
+                alerta_vencido_enviada = 0`,
+            [email, objetivo, usuario.username, ciclo.compraISO, ciclo.vencimientoISO]
+        );
+
+        return enviarMensaje(
+            chatId,
+            `✅ <b>CORREO ASIGNADO (30 DÍAS)</b>\n` +
+            `- Administrador / Usuario: <b>@${objetivo}</b>\n` +
+            `- Correo: <code>${email}</code>\n` +
+            `- Fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
+            `- Duración: <b>30 días</b>\n` +
+            `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>`
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // VER MIS CORREOS ASIGNADOS
+    // ---------------------------------------------------------------------
+    if (cmd === '/mis_correos') {
+        const rows = await dbAll(
+            `SELECT * FROM correos_asignados WHERE LOWER(asignado_a) = ? ORDER BY fecha_vencimiento ASC`,
+            [usuario.username]
+        );
+        if (!rows.length) {
+            return enviarMensaje(chatId, '📭 No tienes correos asignados actualmente.');
+        }
+        const lista = rows.map(r => {
+            const dias = calcularDiasRestantes(r.fecha_vencimiento);
+            const estado = dias < 0 ? '🔴 Vencido' : `🟢 ${dias} días restantes`;
+            return `• <code>${r.email}</code>\n  Compra: ${isoADMY(r.fecha_compra)} | Vence: <b>${isoADMY(r.fecha_vencimiento)}</b> (${estado})`;
+        }).join('\n\n');
+
+        return enviarMensaje(chatId, `📧 <b>Tus correos autorizados:</b>\n\n${lista}`);
+    }
+
+    // ---------------------------------------------------------------------
+    // CONSULTA DIRECTA ENVIANDO UN CORREO ELECTRÓNICO
+    // ---------------------------------------------------------------------
+    const matchEmail = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    if (matchEmail) {
+        const email = matchEmail[0].toLowerCase();
+
+        // Validar permiso sobre ese correo antes de mostrar botones
+        const acceso = await validarAccesoACorreo(usuario, email);
+        if (!acceso.permitido) {
+            return enviarMensaje(chatId, acceso.motivo);
+        }
+
+        let infoVigencia = '';
+        if (acceso.registro) {
+            infoVigencia = `\n📅 Vence: <b>${isoADMY(acceso.registro.fecha_vencimiento)}</b> (${acceso.diasRestantes} días restantes)`;
+        }
+
+        return enviarMensaje(
+            chatId,
+            `📧 Correo autorizado: <code>${email}</code>${infoVigencia}\n\nSelecciona la opción que deseas consultar:`,
+            construirTecladoOpciones(usuario.rol, email)
+        );
+    }
+
+    return enviarMensaje(
+        chatId,
+        '✉️ Envía el <b>correo de Netflix</b> autorizado para consultar su código, o usa <code>/panel</code> para ver tus comandos.'
+    );
 }
 
+// =========================================================================
+// 🔘 MANEJO DE BOTONES INLINE (CALLBACKS)
+// =========================================================================
 async function manejarCallback(cb) {
     if (!cb || !cb.data || !cb.message) return;
 
@@ -412,23 +1006,34 @@ async function manejarCallback(cb) {
     const fromUser = cb.from || {};
     const username = normalizarUsername(fromUser.username);
 
-    if (!(await estaAutorizado(username))) {
-        return responderCallback(cb.id, 'Acceso no autorizado.');
+    const usuario = await obtenerUsuarioDB(username, fromUser.id);
+    if (!usuario) {
+        return responderCallback(cb.id, 'Acceso no autorizado.', true);
     }
 
-    const [accion, codeType, email] = cb.data.split('|');
-    if (accion === 'tipo' && TIPOS_CODIGO[codeType] && email) {
+    const [accion, opcionKey, email] = cb.data.split('|');
+    if (accion === 'op' && OPCIONES_CORREO[opcionKey] && email) {
+        // Doble bloqueo de seguridad en backend aunque alguien envíe un callback manual
+        if (!usuarioPuedeUsarOpcion(usuario.rol, opcionKey)) {
+            return responderCallback(cb.id, '⛔ Opción bloqueada para tu rol.', true);
+        }
+
+        const acceso = await validarAccesoACorreo(usuario, email);
+        if (!acceso.permitido) {
+            return responderCallback(cb.id, '⛔ Correo no autorizado o vencido.', true);
+        }
+
         await responderCallback(cb.id, 'Buscando en Gmail...');
-        await ejecutarConsulta(chatId, messageId, fromUser, email, codeType);
+        await ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcionKey);
     }
 }
 
 // =========================================================================
-// 🔄 INICIO DEL BOT (POLLING)
+// 🔄 INICIO DEL BOT (LONG POLLING)
 // =========================================================================
 async function iniciarPolling() {
     let offset = 0;
-    console.log(`🤖 Bot iniciado. Correo Gmail: ${GMAIL_USER} | Admin: @${ADMIN_USERNAME}`);
+    console.log(`🤖 OASIS PROSTORE Bot activo. Dueños: ${ALL_OWNERS.map(o => '@' + o).join(', ')}`);
 
     while (true) {
         try {
