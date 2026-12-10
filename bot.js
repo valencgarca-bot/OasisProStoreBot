@@ -262,7 +262,7 @@ function extraerEnlacesDeBotones(html) {
     return resultados;
 }
 
-function extraerCodigosNumericos(textoCuerpoPrincipal) {
+function extraerCodigosNumericos(textoCuerpoPrincipal, longitudPreferida = null) {
     const limpio = limpiarPieDePaginaSRC(textoCuerpoPrincipal);
     const candidatos = limpio.match(/(?<![A-Za-z0-9_#-])\d{4,8}(?![A-Za-z0-9_#-])/g) || [];
     const filtrados = candidatos.filter(num => {
@@ -272,7 +272,12 @@ function extraerCodigosNumericos(textoCuerpoPrincipal) {
         }
         return true;
     });
-    return filtrados.length ? filtrados : candidatos;
+    const lista = filtrados.length ? filtrados : candidatos;
+    if (longitudPreferida) {
+        const exactos = lista.filter(c => c.length === longitudPreferida);
+        if (exactos.length) return exactos;
+    }
+    return lista;
 }
 
 function detectarTipoCorreoNetflix(textoCombinado) {
@@ -297,7 +302,7 @@ function detectarTipoCorreoNetflix(textoCombinado) {
     }
 
     if (
-        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|رمز\s*التحقق)/i.test(t)
+        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|رمز\s*التحقق|confirme\s*com\s*o\s*c[oó]digo|ingresa\s*este\s*c[oó]digo\s*de\s*verificaci[oó]n)/i.test(t)
     ) {
         return 'verification_code';
     }
@@ -331,12 +336,10 @@ function analizarCorreoEstricto(mail, opcionKey) {
 
     const tipoCorreo = detectarTipoCorreoNetflix(cuerpoSinPie);
     const enlaces = extraerEnlacesDeBotones(html);
-    const codigos = extraerCodigosNumericos(cuerpoSinPie);
 
+    // 4. Restablecer contraseña: SOLO correos de restablecimiento
     if (opcionKey === 'reset_password') {
-        if (tipoCorreo !== 'reset_password' && !enlaces.some(e => /password|reset|loginhelp/i.test(e.url + ' ' + e.label))) {
-            return { success: false };
-        }
+        if (tipoCorreo !== 'reset_password') return { success: false };
         const botonReset = enlaces.find(e =>
             /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)
         ) || enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
@@ -347,10 +350,12 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
+    // 3. Nueva solicitud de inicio de sesión: SOLO correos de nueva solicitud
     if (opcionKey === 'new_login_request') {
+        if (tipoCorreo !== 'new_login_request') return { success: false };
         const botonAprobar = enlaces.find(e =>
             /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
-        ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || (tipoCorreo === 'new_login_request' ? enlaces[0] : null);
+        ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || enlaces[0];
 
         if (botonAprobar) {
             return { success: true, code: null, link: botonAprobar.url };
@@ -358,8 +363,10 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
+    // 1. Acceso temporal: SOLO correos de acceso temporal
     if (opcionKey === 'temp_access') {
         if (tipoCorreo !== 'temp_access') return { success: false };
+        const codigos = extraerCodigosNumericos(cuerpoSinPie, 4);
         if (codigos.length > 0) {
             return { success: true, code: codigos[0], link: null };
         }
@@ -372,20 +379,20 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
+    // 2. Código inicio sesión: SOLO correos de inicio de sesión (4 dígitos)
     if (opcionKey === 'signin_code') {
-        if (tipoCorreo === 'verification_code' || tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
-            return { success: false };
-        }
+        if (tipoCorreo !== 'signin_code') return { success: false };
+        const codigos = extraerCodigosNumericos(cuerpoSinPie, 4);
         if (codigos.length > 0) {
             return { success: true, code: codigos[0], link: null };
         }
         return { success: false };
     }
 
+    // 5. Código verificación: SOLO correos de código de verificación (6 dígitos)
     if (opcionKey === 'verification_code') {
-        if (tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
-            return { success: false };
-        }
+        if (tipoCorreo !== 'verification_code') return { success: false };
+        const codigos = extraerCodigosNumericos(cuerpoSinPie, 6);
         if (codigos.length > 0) {
             return { success: true, code: codigos[0], link: null };
         }
