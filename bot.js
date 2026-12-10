@@ -178,7 +178,7 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🧠 LÓGICA DE EXTRACCIÓN MULTILINGÜE EN GMAIL (IMAP)
+// 🧠 CLASIFICACIÓN Y EXTRACCIÓN PRECISA POR TIPO DE CORREO
 // =========================================================================
 function convertirDigitosOccidentales(str) {
     return String(str || '')
@@ -188,7 +188,7 @@ function convertirDigitosOccidentales(str) {
 
 function unirDigitosEspaciados(str) {
     return convertirDigitosOccidentales(str).replace(
-        /(?<!\d)(\d(?:[\s\u00A0\u200B-\u200F\u202A-\u202E]{1,3}\d){3,7})(?!\d)/g,
+        /(?<!\d)(\d(?:[\s\u00A0\u200B-\u200F\u202A-\u202E]{1,4}\d){3,7})(?!\d)/g,
         m => m.replace(/\D/g, '')
     );
 }
@@ -196,11 +196,39 @@ function unirDigitosEspaciados(str) {
 function enlaceNetflixSeguro(value) {
     try {
         const u = new URL(value);
-        return u.protocol === 'https:' && !u.username && !u.password &&
-            (u.hostname === 'netflix.com' || u.hostname.endsWith('.netflix.com')) ? u.href : null;
+        if (u.protocol !== 'https:' || u.username || u.password) return null;
+        if (u.hostname !== 'netflix.com' && !u.hostname.endsWith('.netflix.com')) return null;
+        // Excluir enlaces genéricos de ayuda o centro de ayuda
+        if (/\/help(\/|$|\?)/i.test(u.pathname)) return null;
+        return u.href;
     } catch (_) {
         return null;
     }
+}
+
+function extraerEnlacesDeBotones(html) {
+    const resultados = [];
+    const anchorRegex = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let match;
+    while ((match = anchorRegex.exec(html)) !== null) {
+        const hrefLimpio = enlaceNetflixSeguro(match[1].replace(/&amp;/g, '&'));
+        if (!hrefLimpio) continue;
+        const etiquetaTexto = unirDigitosEspaciados(match[2].replace(/<[^>]*>/g, ' '))
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+        resultados.push({ url: hrefLimpio, label: etiquetaTexto });
+    }
+
+    // Respaldo si el enlace viene fuera de etiqueta <a>
+    const rawUrls = html.match(/https:\/\/[^\s"'<>]+/gi) || [];
+    for (const u of rawUrls) {
+        const hrefLimpio = enlaceNetflixSeguro(u.replace(/&amp;/g, '&'));
+        if (hrefLimpio && !resultados.some(r => r.url === hrefLimpio)) {
+            resultados.push({ url: hrefLimpio, label: '' });
+        }
+    }
+    return resultados;
 }
 
 function extraerCodigosNumericos(textoNormalizado) {
@@ -215,7 +243,56 @@ function extraerCodigosNumericos(textoNormalizado) {
     return filtrados.length ? filtrados : candidatos;
 }
 
-function analizarCorreoConLogica(mail, opcionKey) {
+// Detecta la categoría real del correo de Netflix (multi-idioma)
+function detectarTipoCorreoNetflix(textoCombinado) {
+    const t = textoCombinado.toLowerCase();
+
+    // 4. Restablecer contraseña
+    if (
+        /(reset\s*password|restablec[eé]\s*tu\s*contrase[ñn]a|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*)?mot\s*de\s*passe|إعادة\s*تعيين\s*كلمة\s*المرور|password\s*reset)/i.test(t)
+    ) {
+        return 'reset_password';
+    }
+
+    // 3. Nueva solicitud de inicio de sesión / Aprobar dispositivo
+    if (
+        /(nueva\s*solicitud\s*de\s*inicio\s*de\s*sesi[oó]n|aprueba\s*la\s*nueva\s*solicitud|new\s*sign-?in\s*request|approve\s*sign-?in|nova\s*solicita[cç][aã]o\s*de\s*login|nouvelle\s*demande\s*de\s*connexion|طلب\s*تسجيل\s*دخول\s*جديد)/i.test(t)
+    ) {
+        return 'new_login_request';
+    }
+
+    // 1. Código de acceso temporal
+    if (
+        /(c[oó]digo\s*de\s*acceso\s*temporal|acesso\s*tempor[aá]rio|temporary\s*access\s*code|acc[eè]s\s*temporaire|رمز\s*الوصول\s*المؤقت)/i.test(t)
+    ) {
+        return 'temp_access';
+    }
+
+    // 5. Código de verificación
+    if (
+        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|c[oó]digo\s*de\s*verifica[cç][aã]o|code\s*de\s*v[eé]rification|رمز\s*التحقق)/i.test(t)
+    ) {
+        return 'verification_code';
+    }
+
+    // 2. Código de inicio de sesión
+    if (
+        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
+    ) {
+        return 'signin_code';
+    }
+
+    // Nuevo dispositivo genérico
+    if (
+        /(nuevo\s*dispositivo|new\s*device|novo\s*aparelho|nouvel\s*appareil|جهاز\s*جديد)/i.test(t)
+    ) {
+        return 'new_device';
+    }
+
+    return 'unknown';
+}
+
+function analizarCorreoEstricto(mail, opcionKey) {
     if (!mail) return { success: false };
 
     const sender = (mail.from && mail.from.value) || [];
@@ -233,47 +310,86 @@ function analizarCorreoConLogica(mail, opcionKey) {
     const subject = unirDigitosEspaciados(subjectRaw).replace(/\s+/g, ' ').trim();
     const todoTexto = `${subject} ${text}`.trim();
 
-    const urls = (html + '\n' + text).match(/https:\/\/[^\s"'<>]+/gi) || [];
-    const enlacesLimpios = urls
-        .map(x => enlaceNetflixSeguro(x.replace(/&amp;/g, '&')))
-        .filter(Boolean);
-
+    const tipoCorreo = detectarTipoCorreoNetflix(todoTexto);
+    const enlaces = extraerEnlacesDeBotones(html);
     const codigos = extraerCodigosNumericos(todoTexto);
 
-    if (
-        opcionKey === 'signin_code' ||
-        opcionKey === 'temp_access_code' ||
-        opcionKey === 'verification_code' ||
-        opcionKey === 'new_device_login'
-    ) {
-        if (codigos.length > 0) {
-            return {
-                success: true,
-                code: codigos[0],
-                link: opcionKey === 'temp_access_code'
-                    ? (enlacesLimpios.find(u => /travel|household|update-primary-location|temporary|verify|code/i.test(u)) || null)
-                    : null
-            };
-        }
-        if (opcionKey === 'new_device_login' && todoTexto.length > 0) {
-            return { success: true, code: null, details: todoTexto.slice(0, 260) };
-        }
-    }
-
-    if (opcionKey === 'temp_access_link') {
-        const linkTemp = enlacesLimpios.find(u => /travel|household|update-primary-location|temporary|verify|login|account/i.test(u))
-            || enlacesLimpios[0]
-            || null;
-        if (linkTemp) return { success: true, code: null, link: linkTemp };
-        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
-    }
-
+    // 4. Restablecer contraseña: enlace del botón rojo
     if (opcionKey === 'reset_password') {
-        const linkReset = enlacesLimpios.find(u => /password|loginhelp|reset|account/i.test(u))
-            || enlacesLimpios[0]
-            || null;
-        if (linkReset) return { success: true, code: null, link: linkReset };
-        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
+        if (tipoCorreo !== 'reset_password' && !enlaces.some(e => /password|reset|loginhelp/i.test(e.url + ' ' + e.label))) {
+            return { success: false };
+        }
+        const botonReset = enlaces.find(e =>
+            /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)
+        ) || enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
+
+        if (botonReset) {
+            return { success: true, code: null, link: botonReset.url };
+        }
+        return { success: false };
+    }
+
+    // 3. Nueva solicitud de inicio de sesión / enlace dentro del botón rojo ("Aprobar")
+    if (opcionKey === 'temp_access_link' || opcionKey === 'new_device_login') {
+        if (opcionKey === 'new_device_login' && tipoCorreo === 'new_login_request') {
+            const botonAprobar = enlaces.find(e =>
+                /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
+            ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || enlaces[0];
+
+            if (botonAprobar) {
+                return { success: true, code: null, link: botonAprobar.url };
+            }
+        }
+
+        if (opcionKey === 'temp_access_link') {
+            const enlaceTemp = enlaces.find(e =>
+                /travel|household|update-primary-location|temporary|aprobar|approve/i.test(e.url + ' ' + e.label)
+            ) || (tipoCorreo === 'new_login_request' && enlaces[0] ? enlaces[0] : null);
+
+            if (enlaceTemp) {
+                return { success: true, code: null, link: enlaceTemp.url };
+            }
+        }
+
+        if (opcionKey === 'new_device_login' && tipoCorreo === 'new_device') {
+            if (codigos.length > 0) {
+                return { success: true, code: codigos[0], link: null };
+            }
+            return { success: true, code: null, details: text.slice(0, 240) };
+        }
+
+        return { success: false };
+    }
+
+    // 1. Código de acceso temporal
+    if (opcionKey === 'temp_access_code') {
+        if (tipoCorreo !== 'temp_access') return { success: false };
+        if (codigos.length > 0) {
+            return { success: true, code: codigos[0], link: null };
+        }
+        return { success: false };
+    }
+
+    // 2. Código de inicio de sesión (círculo)
+    if (opcionKey === 'signin_code') {
+        if (tipoCorreo === 'verification_code' || tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
+            return { success: false };
+        }
+        if (codigos.length > 0) {
+            return { success: true, code: codigos[0], link: null };
+        }
+        return { success: false };
+    }
+
+    // 5. Código de verificación (bola)
+    if (opcionKey === 'verification_code') {
+        if (tipoCorreo === 'reset_password' || tipoCorreo === 'new_login_request') {
+            return { success: false };
+        }
+        if (codigos.length > 0) {
+            return { success: true, code: codigos[0], link: null };
+        }
+        return { success: false };
     }
 
     return { success: false };
@@ -326,7 +442,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
             if (!part) continue;
 
             const parsed = await simpleParser(part.body);
-            const extraido = analizarCorreoConLogica(parsed, opcionKey);
+            const extraido = analizarCorreoEstricto(parsed, opcionKey);
             if (extraido.success) return extraido;
         }
 
@@ -350,7 +466,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 45)
         if (Date.now() + 4000 >= fin) break;
         await new Promise(r => setTimeout(r, 4000));
     }
-    return { success: false, error: 'No se encontró un código o enlace en los correos revisados.' };
+    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en Gmail.' };
 }
 
 // =========================================================================
