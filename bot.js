@@ -228,7 +228,8 @@ function limpiarPieDePaginaSRC(texto) {
 
 function enlaceNetflixSeguro(value) {
     try {
-        const u = new URL(value);
+        const limpio = String(value || '').replace(/[\r\n]+/g, '').trim();
+        const u = new URL(limpio);
         if (u.protocol !== 'https:' || u.username || u.password) return null;
         if (u.hostname !== 'netflix.com' && !u.hostname.endsWith('.netflix.com')) return null;
         if (/\/help(\/|$|\?)/i.test(u.pathname)) return null;
@@ -238,11 +239,13 @@ function enlaceNetflixSeguro(value) {
     }
 }
 
-function extraerEnlacesDeBotones(html) {
+function extraerEnlacesDeBotones(html, textPlano = '') {
     const resultados = [];
-    const anchorRegex = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    const fuente = `${html || ''}\n${textPlano || ''}`;
+
+    const anchorRegex = /<a\b[^>]*href=["']([\s\S]*?)["'][^>]*>([\s\S]*?)<\/a>/gi;
     let match;
-    while ((match = anchorRegex.exec(html)) !== null) {
+    while ((match = anchorRegex.exec(fuente)) !== null) {
         const hrefLimpio = enlaceNetflixSeguro(match[1].replace(/&amp;/g, '&'));
         if (!hrefLimpio) continue;
         const etiquetaTexto = unirDigitosEspaciados(match[2].replace(/<[^>]*>/g, ' '))
@@ -252,9 +255,9 @@ function extraerEnlacesDeBotones(html) {
         resultados.push({ url: hrefLimpio, label: etiquetaTexto });
     }
 
-    const rawUrls = html.match(/https:\/\/[^\s"'<>]+/gi) || [];
+    const rawUrls = fuente.match(/https:\/\/(?:www\.)?netflix\.com\/[^\s"'<>]+/gi) || [];
     for (const u of rawUrls) {
-        const hrefLimpio = enlaceNetflixSeguro(u.replace(/&amp;/g, '&'));
+        const hrefLimpio = enlaceNetflixSeguro(u.replace(/&amp;/g, '&').replace(/[)\],.;]+$/, ''));
         if (hrefLimpio && !resultados.some(r => r.url === hrefLimpio)) {
             resultados.push({ url: hrefLimpio, label: '' });
         }
@@ -280,11 +283,13 @@ function extraerCodigosNumericos(textoCuerpoPrincipal, longitudPreferida = null)
     return lista;
 }
 
-function detectarTipoCorreoNetflix(textoCombinado) {
+function detectarTipoCorreoNetflix(textoCombinado, enlaces = []) {
     const t = textoCombinado.toLowerCase();
+    const tieneEnlaceReset = enlaces.some(e => /\/password(\?|$|\/)|nftoken=/i.test(e.url));
 
     if (
-        /(reset\s*password|restablec[eé]\s*tu\s*contrase[ñn]a|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*)?mot\s*de\s*passe|إعادة\s*تعيين\s*كلمة\s*المرور|password\s*reset)/i.test(t)
+        tieneEnlaceReset ||
+        /(reset\s*(your\s*)?password|restablec[eé](\s*tu)?\s*contrase[ñn]a|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*|votre\s*)?mot\s*de\s*passe|إعادة\s*تعيين\s*كلمة\s*المرور|password\s*reset)/i.test(t)
     ) {
         return 'reset_password';
     }
@@ -323,7 +328,7 @@ function analizarCorreoEstricto(mail, opcionKey) {
     const esNetflix = sender.some(x => /@(?:[a-z0-9-]+\.)*netflix\.com$/i.test(x.address || ''));
     const subjectRaw = String(mail.subject || '');
     const htmlRaw = String(mail.html || '');
-    const textRaw = mail.text || htmlRaw.replace(/<[^>]*>/g, ' ');
+    const textRaw = String(mail.text || htmlRaw.replace(/<[^>]*>/g, ' '));
 
     if (!esNetflix && !/netflix/i.test(`${subjectRaw} ${textRaw}`)) {
         return { success: false };
@@ -334,15 +339,15 @@ function analizarCorreoEstricto(mail, opcionKey) {
     const subject = unirDigitosEspaciados(subjectRaw).replace(/\s+/g, ' ').trim();
     const cuerpoSinPie = limpiarPieDePaginaSRC(`${subject} ${text}`).trim();
 
-    const tipoCorreo = detectarTipoCorreoNetflix(cuerpoSinPie);
-    const enlaces = extraerEnlacesDeBotones(html);
+    const enlaces = extraerEnlacesDeBotones(html, textRaw);
+    const tipoCorreo = detectarTipoCorreoNetflix(cuerpoSinPie, enlaces);
 
-    // 4. Restablecer contraseña: SOLO correos de restablecimiento
+    // 4. Restablecer contraseña: enlace del botón rojo (netflix.com/password o nftoken)
     if (opcionKey === 'reset_password') {
-        if (tipoCorreo !== 'reset_password') return { success: false };
-        const botonReset = enlaces.find(e =>
-            /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)
-        ) || enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
+        const botonReset =
+            enlaces.find(e => /\/password(\?|$|\/)|nftoken=/i.test(e.url)) ||
+            enlaces.find(e => /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)) ||
+            enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
 
         if (botonReset) {
             return { success: true, code: null, link: botonReset.url };
@@ -461,7 +466,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey) {
     }
 }
 
-async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 45) {
+async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 16) {
     const fin = Date.now() + maxSegundos * 1000;
     while (Date.now() < fin) {
         try {
@@ -470,8 +475,8 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, maxSegundos = 45)
         } catch (err) {
             console.error('⚠️ Error IMAP:', err.message);
         }
-        if (Date.now() + 4000 >= fin) break;
-        await new Promise(r => setTimeout(r, 4000));
+        if (Date.now() + 3000 >= fin) break;
+        await new Promise(r => setTimeout(r, 3000));
     }
     return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en Gmail.' };
 }
@@ -754,7 +759,7 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
         `⏳ <b>Buscando en Gmail...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    const res = await buscarEnGmailConEspera(email, opcionKey, 45);
+    const res = await buscarEnGmailConEspera(email, opcionKey, 16);
     const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
     await dbRun(
