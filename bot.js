@@ -11,12 +11,17 @@ const path = require('path');
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8NuI46rdSRdEOIMWnuzkU';
 const BOT_USERNAME_DISPLAY = process.env.BOT_USERNAME_DISPLAY || '@OasisProStoreBot';
 
-const OWNERS_DEFAULT = ['netflixaccesocomplemx', 'oasisprostore'];
+const OWNERS_DEFAULT = ['mxndtjj', 'netflixaccesocomplemx', 'oasisprostore'];
 const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || '')
     .split(',')
     .map(u => u.replace(/^@/, '').trim().toLowerCase())
     .filter(Boolean);
 const ALL_OWNERS = [...new Set([...OWNERS_DEFAULT, ...EXTRA_OWNERS])];
+
+const OWNER_TELEGRAM_IDS_ENV = (process.env.OWNER_TELEGRAM_IDS || '')
+    .split(',')
+    .map(id => Number(id.trim()))
+    .filter(id => Number.isFinite(id) && id > 0);
 
 const GMAIL_USER = process.env.GMAIL_USER || 'darciogarces@gmail.com';
 const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
@@ -46,6 +51,14 @@ const dbRun = (sql, params = []) => new Promise((resolve, reject) => {
 });
 
 db.serialize(() => {
+    db.run(`
+        CREATE TABLE IF NOT EXISTS owner_ids (
+            telegram_id INTEGER PRIMARY KEY,
+            ultimo_username TEXT,
+            fecha_registro DATETIME DEFAULT (datetime('now', 'localtime'))
+        )
+    `);
+
     db.run(`
         CREATE TABLE IF NOT EXISTS usuarios (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,6 +103,13 @@ db.serialize(() => {
              VALUES (?, 'OWNER', 'SYSTEM', 1)
              ON CONFLICT(username) DO UPDATE SET rol = 'OWNER', activo = 1`,
             [owner]
+        );
+    }
+
+    for (const ownerId of OWNER_TELEGRAM_IDS_ENV) {
+        db.run(
+            `INSERT OR IGNORE INTO owner_ids (telegram_id, ultimo_username) VALUES (?, 'ENV_OWNER')`,
+            [ownerId]
         );
     }
 });
@@ -342,7 +362,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
     const enlaces = extraerEnlacesDeBotones(html, textRaw);
     const tipoCorreo = detectarTipoCorreoNetflix(cuerpoSinPie, enlaces);
 
-    // 4. Restablecer contraseña: enlace del botón rojo (netflix.com/password o nftoken)
     if (opcionKey === 'reset_password') {
         const botonReset =
             enlaces.find(e => /\/password(\?|$|\/)|nftoken=/i.test(e.url)) ||
@@ -355,7 +374,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 3. Nueva solicitud de inicio de sesión: SOLO correos de nueva solicitud
     if (opcionKey === 'new_login_request') {
         if (tipoCorreo !== 'new_login_request') return { success: false };
         const botonAprobar = enlaces.find(e =>
@@ -368,7 +386,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 1. Acceso temporal: SOLO correos de acceso temporal
     if (opcionKey === 'temp_access') {
         if (tipoCorreo !== 'temp_access') return { success: false };
         const codigos = extraerCodigosNumericos(cuerpoSinPie, 4);
@@ -384,7 +401,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 2. Código inicio sesión: SOLO correos de inicio de sesión (4 dígitos)
     if (opcionKey === 'signin_code') {
         if (tipoCorreo !== 'signin_code') return { success: false };
         const codigos = extraerCodigosNumericos(cuerpoSinPie, 4);
@@ -394,7 +410,6 @@ function analizarCorreoEstricto(mail, opcionKey) {
         return { success: false };
     }
 
-    // 5. Código verificación: SOLO correos de código de verificación (6 dígitos)
     if (opcionKey === 'verification_code') {
         if (tipoCorreo !== 'verification_code') return { success: false };
         const codigos = extraerCodigosNumericos(cuerpoSinPie, 6);
@@ -488,15 +503,75 @@ function normalizarUsername(username) {
     return (username || '').toString().replace(/^@/, '').trim().toLowerCase();
 }
 
-function esDueno(username) {
+function esDuenoPorNombre(username) {
     return ALL_OWNERS.includes(normalizarUsername(username));
+}
+
+async function esDuenoPermanente(username, telegramId = null) {
+    const limpio = normalizarUsername(username);
+    if (limpio && esDuenoPorNombre(limpio)) {
+        if (telegramId) {
+            await dbRun(
+                `INSERT INTO owner_ids (telegram_id, ultimo_username)
+                 VALUES (?, ?)
+                 ON CONFLICT(telegram_id) DO UPDATE SET ultimo_username = excluded.ultimo_username`,
+                [telegramId, limpio]
+            );
+        }
+        return true;
+    }
+
+    if (telegramId) {
+        const regId = await dbGet(`SELECT telegram_id FROM owner_ids WHERE telegram_id = ?`, [telegramId]);
+        if (regId) {
+            if (limpio) {
+                await dbRun(`UPDATE owner_ids SET ultimo_username = ? WHERE telegram_id = ?`, [limpio, telegramId]);
+            }
+            return true;
+        }
+    }
+
+    if (limpio) {
+        const regDb = await dbGet(
+            `SELECT id, telegram_id FROM usuarios WHERE LOWER(username) = ? AND rol = 'OWNER' AND activo = 1`,
+            [limpio]
+        );
+        if (regDb) {
+            const idFinal = telegramId || regDb.telegram_id;
+            if (idFinal) {
+                await dbRun(
+                    `INSERT INTO owner_ids (telegram_id, ultimo_username)
+                     VALUES (?, ?)
+                     ON CONFLICT(telegram_id) DO UPDATE SET ultimo_username = excluded.ultimo_username`,
+                    [idFinal, limpio]
+                );
+            }
+            return true;
+        }
+    }
+
+    return false;
 }
 
 async function obtenerUsuarioDB(username, telegramId = null) {
     const limpio = normalizarUsername(username);
-    if (!limpio) return null;
+    const esOwner = await esDuenoPermanente(limpio, telegramId);
 
-    if (esDueno(limpio)) {
+    if (esOwner) {
+        const userFinal = limpio || `owner_${telegramId}`;
+        if (telegramId) {
+            const previo = await dbGet(
+                `SELECT username FROM usuarios WHERE telegram_id = ? AND rol = 'OWNER'`,
+                [telegramId]
+            );
+            if (previo && previo.username !== userFinal) {
+                await dbRun(
+                    `UPDATE usuarios SET username = ?, activo = 1 WHERE telegram_id = ? AND rol = 'OWNER'`,
+                    [userFinal, telegramId]
+                ).catch(() => {});
+            }
+        }
+
         await dbRun(
             `INSERT INTO usuarios (username, telegram_id, rol, creado_por, activo)
              VALUES (?, ?, 'OWNER', 'SYSTEM', 1)
@@ -504,9 +579,15 @@ async function obtenerUsuarioDB(username, telegramId = null) {
                 rol = 'OWNER',
                 activo = 1,
                 telegram_id = COALESCE(excluded.telegram_id, usuarios.telegram_id)`,
-            [limpio, telegramId]
+            [userFinal, telegramId]
         );
-    } else if (telegramId) {
+
+        return dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND activo = 1`, [userFinal]);
+    }
+
+    if (!limpio) return null;
+
+    if (telegramId) {
         await dbRun(
             `UPDATE usuarios SET telegram_id = ? WHERE LOWER(username) = ?`,
             [telegramId, limpio]
@@ -679,7 +760,13 @@ function botonReintentar(opcionKey, email) {
 // 🔔 SISTEMA AUTOMÁTICO DE ALERTAS DE RENOVACIÓN
 // =========================================================================
 async function notificarATodosLosDuenos(mensaje) {
-    const duenos = await dbAll(`SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND telegram_id IS NOT NULL`);
+    const duenos = await dbAll(`
+        SELECT DISTINCT telegram_id FROM (
+            SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND telegram_id IS NOT NULL
+            UNION
+            SELECT telegram_id FROM owner_ids WHERE telegram_id IS NOT NULL
+        )
+    `);
     for (const d of duenos) {
         await enviarMensaje(d.telegram_id, mensaje).catch(() => {});
     }
@@ -798,12 +885,11 @@ async function manejarMensaje(msg) {
     const restoTexto = primerEspacio === -1 ? '' : texto.slice(primerEspacio + 1).trim();
     const partes = texto.split(/\s+/);
 
-    if (!username) {
-        return enviarMensaje(chatId, '⚠️ Debes tener un <b>@usuario</b> configurado en Telegram para acceder.');
-    }
-
     const usuario = await obtenerUsuarioDB(username, fromUser.id);
     if (!usuario) {
+        if (!username) {
+            return enviarMensaje(chatId, '⚠️ Debes tener un <b>@usuario</b> configurado en Telegram para acceder.');
+        }
         return enviarMensaje(chatId, `⛔ Acceso denegado para <b>@${username}</b>. Solicita alta al administrador.`);
     }
 
@@ -812,7 +898,7 @@ async function manejarMensaje(msg) {
             return enviarMensaje(
                 chatId,
                 `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
-                `Bienvenido, <b>@${usuario.username}</b>\n\n` +
+                `Bienvenido, <b>@${usuario.username}</b> (ID permanente protegido)\n\n` +
                 `<b>1. Gestión de Administradores y Usuarios:</b>\n` +
                 `• <code>/crear_subadmin @usuario</code> — Crea segundo administrador\n` +
                 `• <code>/crear_cliente @usuario</code> — Crea cliente directo\n` +
@@ -856,7 +942,7 @@ async function manejarMensaje(msg) {
         }
         const objetivo = normalizarUsername(partes[1]);
         if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/crear_subadmin @usuario</code>');
-        if (esDueno(objetivo)) return enviarMensaje(chatId, '⚠️ Ese usuario ya es Dueño.');
+        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ Ese usuario ya es Dueño.');
 
         await dbRun(
             `INSERT INTO usuarios (username, rol, creado_por, activo)
@@ -872,7 +958,7 @@ async function manejarMensaje(msg) {
             return enviarMensaje(chatId, '⛔ Solo el Dueño puede eliminar usuarios generales.');
         }
         const objetivo = normalizarUsername(partes[1]);
-        if (!objetivo || esDueno(objetivo)) {
+        if (!objetivo || esDuenoPorNombre(objetivo)) {
             return enviarMensaje(chatId, '⚠️ No puedes eliminar a un Dueño.');
         }
         await dbRun(`UPDATE usuarios SET activo = 0 WHERE LOWER(username) = ?`, [objetivo]);
@@ -1003,7 +1089,7 @@ async function manejarMensaje(msg) {
         }
         const objetivo = normalizarUsername(partes[1]);
         if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/crear_cliente @usuario</code>');
-        if (esDueno(objetivo)) return enviarMensaje(chatId, '⚠️ No puedes modificar un usuario Dueño.');
+        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ No puedes modificar un usuario Dueño.');
 
         const existente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ?`, [objetivo]);
         if (existente && existente.rol === 'SUBADMIN') {
