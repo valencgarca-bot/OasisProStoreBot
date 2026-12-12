@@ -43,7 +43,7 @@ const PLATAFORMAS = {
 
 function normalizarPlataforma(valor) {
     const v = String(valor || '').trim().toUpperCase();
-    if (v === 'DISNEY' || v === 'DISNEY+' || v === 'DISNEYPLUS') return 'DISNEY';
+    if (v.includes('DISNEY')) return 'DISNEY';
     return 'NETFLIX';
 }
 
@@ -109,9 +109,44 @@ db.serialize(() => {
         )
     `);
 
-    // Migración segura si la tabla existía sin columna plataforma o duracion_dias
     db.run(`ALTER TABLE correos_asignados ADD COLUMN plataforma TEXT NOT NULL DEFAULT 'NETFLIX'`, () => {});
     db.run(`ALTER TABLE correos_asignados ADD COLUMN duracion_dias INTEGER NOT NULL DEFAULT 30`, () => {});
+
+    // Migración segura de índice único para permitir misma cuenta en Netflix y Disney+
+    db.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='correos_asignados'`, (err, row) => {
+        if (!err && row && row.sql && !/UNIQUE\s*\(\s*email\s*,\s*asignado_a\s*,\s*plataforma\s*\)/i.test(row.sql)) {
+            db.serialize(() => {
+                db.run(`
+                    CREATE TABLE IF NOT EXISTS correos_asignados_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT NOT NULL,
+                        asignado_a TEXT NOT NULL,
+                        asignado_por TEXT NOT NULL,
+                        plataforma TEXT NOT NULL DEFAULT 'NETFLIX',
+                        duracion_dias INTEGER NOT NULL DEFAULT 30,
+                        fecha_compra TEXT NOT NULL,
+                        fecha_vencimiento TEXT NOT NULL,
+                        estado TEXT DEFAULT 'ACTIVO',
+                        alerta_2dias_enviada INTEGER DEFAULT 0,
+                        alerta_vencido_enviada INTEGER DEFAULT 0,
+                        UNIQUE(email, asignado_a, plataforma)
+                    )
+                `);
+                db.run(`
+                    INSERT OR IGNORE INTO correos_asignados_new
+                        (id, email, asignado_a, asignado_por, plataforma, duracion_dias, fecha_compra, fecha_vencimiento, estado, alerta_2dias_enviada, alerta_vencido_enviada)
+                    SELECT
+                        id, email, asignado_a, asignado_por,
+                        COALESCE(NULLIF(plataforma, ''), 'NETFLIX'),
+                        COALESCE(duracion_dias, 30),
+                        fecha_compra, fecha_vencimiento, estado, alerta_2dias_enviada, alerta_vencido_enviada
+                    FROM correos_asignados
+                `);
+                db.run(`DROP TABLE correos_asignados`);
+                db.run(`ALTER TABLE correos_asignados_new RENAME TO correos_asignados`);
+            });
+        }
+    });
 
     db.run(`
         CREATE TABLE IF NOT EXISTS historial_consultas (
@@ -142,12 +177,29 @@ db.serialize(() => {
 });
 
 // =========================================================================
-// 💬 SESIONES INTERACTIVAS EN MEMORIA PARA /asignar
+// 💬 SESIONES INTERACTIVAS PARA /asignar + PARSER DE RESUMEN
 // =========================================================================
 const sesionesAsignar = new Map();
 
 function claveSesion(chatId, telegramId) {
     return `${chatId}:${telegramId}`;
+}
+
+function extraerSesionDesdeTextoResumen(textoMensaje) {
+    if (!textoMensaje) return null;
+    const emails = [...new Set((textoMensaje.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
+    const matchUser = textoMensaje.match(/Usuario:\s*@([a-zA-Z0-9_]{3,32})/i) || textoMensaje.match(/@([a-zA-Z0-9_]{3,32})/);
+    const matchPlat = textoMensaje.match(/Plataforma:\s*([^\n]+)/i);
+    const matchDias = textoMensaje.match(/Duraci[oó]n:\s*(\d{1,3})/i);
+
+    if (!emails.length || !matchUser) return null;
+
+    return {
+        emails,
+        usuarioObjetivo: matchUser[1].toLowerCase(),
+        plataforma: matchPlat ? normalizarPlataforma(matchPlat[1]) : 'NETFLIX',
+        duracionDias: matchDias ? parseInt(matchDias[1], 10) : 30
+    };
 }
 
 // =========================================================================
@@ -970,21 +1022,31 @@ async function mostrarResumenConfirmacion(chatId, sesion, editarMsgId = null) {
     return enviarMensaje(chatId, texto, construirTecladoConfirmarAsignar());
 }
 
-async function guardarAsignacionConfirmada(chatId, usuario, sesion) {
+async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId = null) {
     const emails = sesion.emails || [];
     const usuarioObjetivo = normalizarUsername(sesion.usuarioObjetivo);
     const plataformaKey = normalizarPlataforma(sesion.plataforma);
     const plat = PLATAFORMAS[plataformaKey];
     const ciclo = calcularCicloDias(sesion.duracionDias || 30);
 
+    const responderResultado = (htmlMsg) => {
+        if (editarMsgId) {
+            return editarMensaje(chatId, editarMsgId, htmlMsg);
+        }
+        return enviarMensaje(chatId, htmlMsg);
+    };
+
     const userDestino = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND activo = 1`, [usuarioObjetivo]);
     if (!userDestino) {
-        return enviarMensaje(chatId, `⚠️ El usuario <b>@${usuarioObjetivo}</b> no existe o está inactivo. Créalo primero con <code>/crear_cliente @${usuarioObjetivo}</code>.`);
+        return responderResultado(
+            `⚠️ El usuario <b>@${usuarioObjetivo}</b> no existe o está inactivo.\n` +
+            `Créalo primero con <code>/crear_cliente @${usuarioObjetivo}</code> y vuelve a confirmar.`
+        );
     }
 
     if (usuario.rol === 'SUBADMIN') {
         if (userDestino.rol !== 'CLIENT' || userDestino.creado_por !== usuario.username) {
-            return enviarMensaje(chatId, '⛔ Solo puedes asignar correos a los clientes creados por ti.');
+            return responderResultado('⛔ Solo puedes asignar correos a los clientes creados por ti.');
         }
 
         const asignadosLista = [];
@@ -1018,8 +1080,7 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion) {
             ? `\n\n━━━━━━━━━━━━━━━━━━━━\n${construirBloqueCuentasAsignadas(asignadosLista, plataformaKey)}`
             : '';
 
-        return enviarMensaje(
-            chatId,
+        return responderResultado(
             `✅ <b>ASIGNACIÓN COMPLETADA (${plat.badge})</b>\n` +
             `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
             `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
@@ -1048,8 +1109,7 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion) {
         );
     }
 
-    return enviarMensaje(
-        chatId,
+    return responderResultado(
         `✅ <b>ASIGNACIÓN COMPLETADA (${plat.badge})</b>\n` +
         `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
         `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
@@ -1460,7 +1520,7 @@ async function manejarMensaje(msg) {
         if (netflixRows.length) lineas.push(...netflixRows.map(formatearFila));
         else lineas.push('<i>Sin cuentas registradas.</i>');
 
-        lineas.push('\n<b>🔵 DISNEY+ (${disneyRows.length}):</b>'.replace('${disneyRows.length}', String(disneyRows.length)));
+        lineas.push(`\n<b>🔵 DISNEY+ (${disneyRows.length}):</b>`);
         if (disneyRows.length) lineas.push(...disneyRows.map(formatearFila));
         else lineas.push('<i>Sin cuentas registradas.</i>');
 
@@ -1616,11 +1676,16 @@ async function manejarCallback(cb) {
     }
 
     if (cb.data.startsWith('asig_plat|')) {
-        const sesion = sesionesAsignar.get(sesKey);
-        if (!sesion) {
+        const platKey = normalizarPlataforma(cb.data.split('|')[1]);
+        let sesion = sesionesAsignar.get(sesKey);
+        if (!sesion || !sesion.emails || !sesion.emails.length) {
+            const extraida = extraerSesionDesdeTextoResumen(cb.message.text || '');
+            if (extraida) sesion = extraida;
+        }
+        if (!sesion || !sesion.emails || !sesion.emails.length) {
             return responderCallback(cb.id, 'Sesión expirada. Escribe /asignar de nuevo.', true);
         }
-        const platKey = normalizarPlataforma(cb.data.split('|')[1]);
+
         sesion.plataforma = platKey;
         sesion.paso = 'ESPERANDO_DURACION';
         sesionesAsignar.set(sesKey, sesion);
@@ -1629,6 +1694,8 @@ async function manejarCallback(cb) {
         return editarMensaje(
             chatId,
             messageId,
+            `✅ Correo: <code>${sesion.emails.join(', ')}</code>\n` +
+            `✅ Usuario: <b>@${sesion.usuarioObjetivo}</b>\n` +
             `✅ Plataforma seleccionada: <b>${PLATAFORMAS[platKey].badge}</b>\n\n` +
             `<b>4. 📅 Duración de la asignación:</b>\n` +
             `Escribe la cantidad de días (por ejemplo: <code>30</code>).`
@@ -1636,13 +1703,17 @@ async function manejarCallback(cb) {
     }
 
     if (cb.data === 'asig_confirm') {
-        const sesion = sesionesAsignar.get(sesKey);
+        let sesion = sesionesAsignar.get(sesKey);
+        if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
+            sesion = extraerSesionDesdeTextoResumen(cb.message.text || '');
+        }
         if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
             return responderCallback(cb.id, 'Datos incompletos. Usa /asignar.', true);
         }
+
         sesionesAsignar.delete(sesKey);
         await responderCallback(cb.id, 'Guardando asignación...');
-        await guardarAsignacionConfirmada(chatId, usuario, sesion);
+        await guardarAsignacionConfirmada(chatId, usuario, sesion, messageId);
         return;
     }
 
