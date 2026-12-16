@@ -196,11 +196,11 @@ db.serialize(() => {
 // 🌐 CLIENTE API EXTERNA (https://sonidayy.emaargroup.org)
 // =========================================================================
 const MAPA_CATEGORIAS_API = {
-    temp_access: ['Household Code', 'Temporary Access', 'temp_access'],
-    signin_code: ['Sign-in Code', 'Signin Code', 'signin_code'],
-    new_login_request: ['TV Login Link', 'Approve Sign-in', 'new_login_request'],
-    reset_password: ['Reset Password', 'reset_password'],
-    verification_code: ['Verify Email', 'Verification Code After Login', 'verification_code']
+    temp_access: ['Household'],
+    signin_code: ['Login Code'],
+    new_login_request: ['TV Login'],
+    reset_password: ['Reset'],
+    verification_code: ['Verify Email', 'Verification Code After Login']
 };
 
 function emaarApiRequest(method, endpointPath, bodyObj = null) {
@@ -336,6 +336,8 @@ async function consultarApiFetch(email, opcionKey, plataformaKey = 'NETFLIX') {
                 option: opcionKey,
                 platform: plat
             });
+
+            console.log(`📡 POST /api/fetch (${emailLimpio}, cat="${cat}") -> HTTP ${resp.status}:`, JSON.stringify(resp.data).slice(0, 400));
 
             if (!resp.ok) {
                 console.log(`⚠️ POST /api/fetch (${cat}) HTTP ${resp.status}: ${resp.error}`);
