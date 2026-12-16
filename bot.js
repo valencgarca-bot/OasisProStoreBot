@@ -195,6 +195,14 @@ db.serialize(() => {
 // =========================================================================
 // 🌐 CLIENTE API EXTERNA (https://sonidayy.emaargroup.org)
 // =========================================================================
+const MAPA_CATEGORIAS_API = {
+    temp_access: ['Household Code', 'Temporary Access', 'temp_access'],
+    signin_code: ['Sign-in Code', 'Signin Code', 'signin_code'],
+    new_login_request: ['TV Login Link', 'Approve Sign-in', 'new_login_request'],
+    reset_password: ['Reset Password', 'reset_password'],
+    verification_code: ['Verify Email', 'Verification Code After Login', 'verification_code']
+};
+
 function emaarApiRequest(method, endpointPath, bodyObj = null) {
     return new Promise((resolve, reject) => {
         if (!EMAAR_API_TOKEN) {
@@ -260,61 +268,96 @@ async function consultarApiPermissions() {
 }
 
 function extraerResultadoDesdePayloadApi(payload) {
-    const textoPlano = typeof payload === 'string'
-        ? payload
-        : JSON.stringify(payload || {});
+    if (!payload) return { code: null, link: null, details: null };
 
-    const urls = textoPlano.match(/https:\/\/(?:www\.)?(?:netflix|disneyplus|disney)\.[a-z.]+\/[^\s"'<>\\]+/gi) || [];
-    const enlaceLimpio = urls.length
-        ? urls[0].replace(/\\u0026/g, '&').replace(/[)\],.;"]+$/, '')
-        : null;
+    const obj = (typeof payload === 'object' && payload.data && typeof payload.data === 'object')
+        ? payload.data
+        : (typeof payload === 'object' ? payload : null);
 
-    const sinUrls = textoPlano.replace(/https?:\/\/[^\s"'<>\\]+/gi, ' ');
-    const codigos = sinUrls.match(/(?<![A-Za-z0-9_#.-])\d{4,8}(?![A-Za-z0-9_#.-])/g) || [];
-    const codigoLimpio = codigos.find(c => {
-        if (c.length === 4) {
-            const n = parseInt(c, 10);
-            if (n >= 1990 && n <= 2035) return false;
+    let code = null;
+    let link = null;
+    let details = null;
+
+    if (obj) {
+        const candCode = obj.code ?? obj.login_code ?? obj.loginCode ?? obj.otp ?? obj.verification_code ?? null;
+        if (candCode !== null && candCode !== undefined && String(candCode).trim() !== '') {
+            code = String(candCode).trim();
         }
-        return true;
-    }) || codigos[0] || null;
+        const candLink = obj.link ?? obj.url ?? obj.reset_link ?? obj.login_link ?? null;
+        if (candLink && /^https?:\/\//i.test(String(candLink).trim())) {
+            link = String(candLink).trim();
+        }
+        const candDetail = obj.message ?? obj.email_time ?? obj.region ?? obj.status ?? null;
+        if (candDetail) details = String(candDetail).slice(0, 140);
+    }
 
-    const detalle = (payload && typeof payload === 'object')
-        ? (payload.message || payload.subject || payload.status || payload.category || null)
-        : null;
+    const textoPlano = typeof payload === 'string' ? payload : JSON.stringify(payload);
+
+    if (!link) {
+        const urls = textoPlano.match(/https:\/\/[^\s"'<>\\]+/gi) || [];
+        if (urls.length) link = urls[0].replace(/\\u0026/g, '&').replace(/[)\],.;"]+$/, '');
+    }
+
+    if (!code) {
+        const sinUrls = textoPlano.replace(/https?:\/\/[^\s"'<>\\]+/gi, ' ');
+        const matchEtiqueta = sinUrls.match(/(?:code|login\s*code|otp)["'\s:=-]+([A-Za-z0-9]{4,10})/i);
+        if (matchEtiqueta) {
+            code = matchEtiqueta[1];
+        } else {
+            const codigos = sinUrls.match(/(?<![A-Za-z0-9_#.-])\d{4,8}(?![A-Za-z0-9_#.-])/g) || [];
+            code = codigos.find(c => {
+                if (c.length === 4) {
+                    const n = parseInt(c, 10);
+                    if (n >= 1990 && n <= 2035) return false;
+                }
+                return true;
+            }) || codigos[0] || null;
+        }
+    }
 
     return {
-        code: codigoLimpio,
-        link: enlaceLimpio,
-        details: detalle ? String(detalle).slice(0, 140) : 'API Emaar Group'
+        code,
+        link,
+        details: details || 'API Emaar Group'
     };
 }
 
 async function consultarApiFetch(email, opcionKey, plataformaKey = 'NETFLIX') {
-    try {
-        const resp = await emaarApiRequest('POST', '/api/fetch', {
-            email: email.trim().toLowerCase(),
-            category: opcionKey,
-            option: opcionKey,
-            platform: normalizarPlataforma(plataformaKey)
-        });
+    const categoriasCandidatas = MAPA_CATEGORIAS_API[opcionKey] || [opcionKey];
+    const emailLimpio = email.trim().toLowerCase();
+    const plat = normalizarPlataforma(plataformaKey);
 
-        if (!resp.ok || !resp.data) return { success: false };
+    for (const cat of categoriasCandidatas) {
+        try {
+            const resp = await emaarApiRequest('POST', '/api/fetch', {
+                email: emailLimpio,
+                category: cat,
+                type: cat,
+                option: opcionKey,
+                platform: plat
+            });
 
-        const extraido = extraerResultadoDesdePayloadApi(resp.data);
-        if (extraido.code || extraido.link) {
-            return {
-                success: true,
-                code: extraido.code,
-                link: extraido.link,
-                details: extraido.details
-            };
+            if (!resp.ok) {
+                console.log(`⚠️ POST /api/fetch (${cat}) HTTP ${resp.status}: ${resp.error}`);
+                continue;
+            }
+
+            if (!resp.data) continue;
+            const extraido = extraerResultadoDesdePayloadApi(resp.data);
+            if (extraido.code || extraido.link) {
+                return {
+                    success: true,
+                    code: extraido.code,
+                    link: extraido.link,
+                    details: `${extraido.details} [${cat}]`
+                };
+            }
+        } catch (err) {
+            console.error(`⚠️ Error POST /api/fetch (${cat}):`, err.message);
         }
-        return { success: false };
-    } catch (err) {
-        console.error('⚠️ Error POST /api/fetch:', err.message);
-        return { success: false };
     }
+
+    return { success: false };
 }
 
 // =========================================================================
@@ -842,7 +885,10 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey, plataformaKey = 'NETF
     }
 }
 
-async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = 'NETFLIX', maxSegundos = 12) {
+async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = 'NETFLIX', maxSegundos = 10) {
+    const apiRes = await consultarApiFetch(correoCuenta, opcionKey, plataformaKey);
+    if (apiRes.success) return apiRes;
+
     const fin = Date.now() + maxSegundos * 1000;
     while (Date.now() < fin) {
         try {
@@ -855,9 +901,6 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = '
         await new Promise(r => setTimeout(r, 3000));
     }
 
-    const apiRes = await consultarApiFetch(correoCuenta, opcionKey, plataformaKey);
-    if (apiRes.success) return apiRes;
-
     const prov = await buscarUltimoProveedor(correoCuenta);
     if (prov && (prov.codigo || prov.enlace)) {
         return {
@@ -868,7 +911,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = '
         };
     }
 
-    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en Gmail, API ni espejo del proveedor.' };
+    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en API, Gmail ni espejo del proveedor.' };
 }
 
 // =========================================================================
@@ -1433,10 +1476,10 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
     await editarMensaje(
         chatId,
         messageId,
-        `⏳ <b>Buscando en Gmail, API y espejo (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
+        `⏳ <b>Buscando en API, Gmail y espejo (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    const res = await buscarEnGmailConEspera(email, opcionKey, platKey, 12);
+    const res = await buscarEnGmailConEspera(email, opcionKey, platKey, 10);
     const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
     await dbRun(
