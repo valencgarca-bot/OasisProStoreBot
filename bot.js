@@ -12,7 +12,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8N
 const BOT_USERNAME_DISPLAY = process.env.BOT_USERNAME_DISPLAY || '@OasisProStoreBot';
 const PROVEEDOR_BOT_USERNAME = (process.env.PROVEEDOR_BOT_USERNAME || 'mylordhh_bot').replace(/^@/, '').toLowerCase();
 
-// API EXTERNA EMAAR GROUP
+// API EXTERNA EMAAR GROUP (CATEGORÍAS EN INGLÉS)
 const EMAAR_API_BASE_URL = (process.env.EMAAR_API_BASE_URL || 'https://sonidayy.emaargroup.org').replace(/\/+$/, '');
 const EMAAR_API_TOKEN = process.env.EMAAR_API_TOKEN || 'rYoj9Jx5RLPpweU-3MXHte2sIlrfs-JMWDUcJtvk10s';
 
@@ -193,7 +193,7 @@ db.serialize(() => {
 });
 
 // =========================================================================
-// 🌐 CLIENTE API EXTERNA (https://sonidayy.emaargroup.org)
+// 🌐 CLIENTE API EXTERNA (https://sonidayy.emaargroup.org) - EN INGLÉS
 // =========================================================================
 const MAPA_CATEGORIAS_API = {
     temp_access: ['Household'],
@@ -339,12 +339,9 @@ async function consultarApiFetch(email, opcionKey, plataformaKey = 'NETFLIX') {
 
             console.log(`📡 POST /api/fetch (${emailLimpio}, cat="${cat}") -> HTTP ${resp.status}:`, JSON.stringify(resp.data).slice(0, 400));
 
-            if (!resp.ok) {
-                console.log(`⚠️ POST /api/fetch (${cat}) HTTP ${resp.status}: ${resp.error}`);
-                continue;
-            }
-
+            if (!resp.ok) continue;
             if (!resp.data) continue;
+
             const extraido = extraerResultadoDesdePayloadApi(resp.data);
             if (extraido.code || extraido.link) {
                 return {
@@ -570,7 +567,7 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🧠 CLASIFICACIÓN Y EXTRACCIÓN POR PLATAFORMA (NETFLIX Y DISNEY+)
+// 🧠 CLASIFICACIÓN Y EXTRACCIÓN POR PLATAFORMA (ESPAÑOL + MULTIIDIOMA EN GMAIL)
 // =========================================================================
 function convertirDigitosOccidentales(str) {
     return String(str || '')
@@ -662,31 +659,31 @@ function detectarTipoCorreoNetflix(textoCombinado, enlaces = []) {
 
     if (
         tieneEnlaceReset ||
-        /(reset\s*(your\s*)?password|restablec[eé](\s*tu)?\s*contrase[ñn]a|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*|votre\s*)?mot\s*de\s*passe|إعادة\s*تعيين\s*كلمة\s*المرور|password\s*reset)/i.test(t)
+        /(restablec[eé](\s*tu)?\s*contrase[ñn]a|cambiar\s*(tu)?\s*contrase[ñn]a|reset\s*(your\s*)?password|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*|votre\s*)?mot\s*de\s*passe|password\s*reset)/i.test(t)
     ) {
         return 'reset_password';
     }
 
     if (
-        /(nueva\s*solicitud\s*de\s*inicio\s*de\s*sesi[oó]n|aprueba\s*la\s*nueva\s*solicitud|new\s*sign-?in\s*request|approve\s*sign-?in|nova\s*solicita[cç][aã]o\s*de\s*login|nouvelle\s*demande\s*de\s*connexion|طلب\s*تسجيل\s*دخول\s*جديد)/i.test(t)
+        /(nueva\s*solicitud\s*de\s*inicio\s*de\s*sesi[oó]n|aprueba\s*la\s*nueva\s*solicitud|new\s*sign-?in\s*request|approve\s*sign-?in|nova\s*solicita[cç][aã]o\s*de\s*login|nouvelle\s*demande\s*de\s*connexion)/i.test(t)
     ) {
         return 'new_login_request';
     }
 
     if (
-        /(c[oó]digo\s*de\s*acceso\s*temporal|acesso\s*tempor[aá]rio|temporary\s*access\s*code|acc[eè]s\s*temporaire|رمز\s*الوصول\s*المؤقت)/i.test(t)
+        /(c[oó]digo\s*de\s*acceso\s*temporal|acceso\s*temporal|acesso\s*tempor[aá]rio|temporary\s*access\s*code|acc[eè]s\s*temporaire)/i.test(t)
     ) {
         return 'temp_access';
     }
 
     if (
-        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|رمز\s*التحقق|confirme\s*com\s*o\s*c[oó]digo|ingresa\s*este\s*c[oó]digo\s*de\s*verificaci[oó]n)/i.test(t)
+        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|confirme\s*com\s*o\s*c[oó]digo|ingresa\s*este\s*c[oó]digo\s*de\s*verificaci[oó]n)/i.test(t)
     ) {
         return 'verification_code';
     }
 
     if (
-        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
+        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion)/i.test(t)
     ) {
         return 'signin_code';
     }
@@ -771,7 +768,7 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
     if (opcionKey === 'reset_password') {
         const botonReset =
             enlaces.find(e => /\/password(\?|$|\/)|nftoken=/i.test(e.url)) ||
-            enlaces.find(e => /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)) ||
+            enlaces.find(e => /restablecer|reset|password|senha|mot de passe/i.test(e.label)) ||
             enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
 
         if (botonReset) {
@@ -783,7 +780,7 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
     if (opcionKey === 'new_login_request') {
         if (tipoCorreo !== 'new_login_request') return { success: false };
         const botonAprobar = enlaces.find(e =>
-            /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
+            /aprobar|approve|aprovar|approuver/i.test(e.label)
         ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || enlaces[0];
 
         if (botonAprobar) {
@@ -1033,6 +1030,7 @@ async function validarAccesoACorreo(usuario, email, plataformaPreferida = null) 
         return {
             permitido: true,
             registro: registroPlat || null,
+            diasRestantes: registroPlat ? calcularDiasRestantes(registroPlat.fecha_vencimiento) : null,
             plataforma: registroPlat ? normalizarPlataforma(registroPlat.plataforma) : normalizarPlataforma(plataformaPreferida || 'NETFLIX')
         };
     }
@@ -1958,7 +1956,10 @@ async function manejarMensaje(msg) {
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
         let infoVigencia = `\n📺 Plataforma: <b>${plat.badge}</b>`;
         if (acceso.registro) {
-            infoVigencia += `\n📅 Vence: <b>${isoADMY(acceso.registro.fecha_vencimiento)}</b> (${acceso.diasRestantes} días restantes)`;
+            const diasTxt = (typeof acceso.diasRestantes === 'number' && !Number.isNaN(acceso.diasRestantes))
+                ? ` (${acceso.diasRestantes} días restantes)`
+                : '';
+            infoVigencia += `\n📅 Vence: <b>${isoADMY(acceso.registro.fecha_vencimiento)}</b>${diasTxt}`;
         }
 
         return enviarMensaje(
