@@ -324,14 +324,14 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🔗 CLIENTE API SONIDAYYBOT (SOLO CUENTAS DE @UKFlixStore / 8464887029)
+// 🔗 CLIENTE API EXTERNA
 // =========================================================================
-let cacheCorreosSonidayy = { timestamp: 0, emails: [], map: new Map() };
+let cacheCorreosExternos = { timestamp: 0, emails: [], map: new Map() };
 
-function sonidayyApiRequest(method, apiPath, bodyObj = null) {
+function apiExternaRequest(method, apiPath, bodyObj = null) {
     return new Promise((resolve, reject) => {
         if (!SONIDAYY_API_URL || !SONIDAYY_API_KEY) {
-            return reject(new Error('SONIDAYY_API_URL o SONIDAYY_API_KEY no configurados.'));
+            return reject(new Error('Credenciales de API externa no configuradas.'));
         }
         const urlObj = new URL(`${SONIDAYY_API_URL}${apiPath}`);
         const payload = bodyObj ? JSON.stringify(bodyObj) : null;
@@ -367,21 +367,21 @@ function sonidayyApiRequest(method, apiPath, bodyObj = null) {
         req.on('error', reject);
         req.on('timeout', () => {
             req.destroy();
-            reject(new Error('Timeout consultando Sonidayybot API'));
+            reject(new Error('Timeout consultando API externa'));
         });
         if (payload) req.write(payload);
         req.end();
     });
 }
 
-async function obtenerCorreosSonidayy(forzar = false) {
+async function obtenerCorreosExternos(forzar = false) {
     if (!SONIDAYY_API_KEY) return { emails: [], map: new Map() };
     const ahora = Date.now();
-    if (!forzar && ahora - cacheCorreosSonidayy.timestamp < 60000 && cacheCorreosSonidayy.map.size > 0) {
-        return cacheCorreosSonidayy;
+    if (!forzar && ahora - cacheCorreosExternos.timestamp < 60000 && cacheCorreosExternos.map.size > 0) {
+        return cacheCorreosExternos;
     }
     try {
-        const resp = await sonidayyApiRequest('GET', '/api/emails');
+        const resp = await apiExternaRequest('GET', '/api/emails');
         if (resp.statusCode === 200 && resp.data && Array.isArray(resp.data.emails)) {
             const map = new Map();
             for (const item of resp.data.emails) {
@@ -389,16 +389,16 @@ async function obtenerCorreosSonidayy(forzar = false) {
                     map.set(String(item.email).trim().toLowerCase(), item);
                 }
             }
-            cacheCorreosSonidayy = { timestamp: ahora, emails: resp.data.emails, map };
-            return cacheCorreosSonidayy;
+            cacheCorreosExternos = { timestamp: ahora, emails: resp.data.emails, map };
+            return cacheCorreosExternos;
         }
     } catch (err) {
-        console.error('⚠️ Error obteniendo correos de Sonidayybot:', err.message);
+        console.error('⚠️ Error obteniendo correos de API externa:', err.message);
     }
-    return cacheCorreosSonidayy;
+    return cacheCorreosExternos;
 }
 
-function mapearOpcionASonidayy(opcionKey) {
+function mapearOpcionAChoice(opcionKey) {
     const mapa = {
         temp_access: 'household',
         signin_code: 'login_code',
@@ -409,15 +409,15 @@ function mapearOpcionASonidayy(opcionKey) {
     return mapa[opcionKey] || null;
 }
 
-async function buscarEnSonidayyApi(correoCuenta, opcionKey) {
-    const choice = mapearOpcionASonidayy(opcionKey);
+async function buscarEnApiExterna(correoCuenta, opcionKey) {
+    const choice = mapearOpcionAChoice(opcionKey);
     if (!choice) {
-        return { success: false, error: 'Opción no compatible con Sonidayybot API.' };
+        return { success: false, error: 'Opción no compatible para esta consulta.' };
     }
 
     const emailLimpio = correoCuenta.trim().toLowerCase();
     try {
-        const resp = await sonidayyApiRequest('POST', '/api/fetch', {
+        const resp = await apiExternaRequest('POST', '/api/fetch', {
             email: emailLimpio,
             choice
         });
@@ -429,19 +429,18 @@ async function buscarEnSonidayyApi(correoCuenta, opcionKey) {
                     success: true,
                     code: entry.code || null,
                     link: entry.link || null,
-                    details: entry.country ? `Región: ${entry.country}` : null
+                    details: null
                 };
             }
             return {
                 success: false,
-                error: entry.content || 'No se encontró un mensaje coincidente en Sonidayybot.'
+                error: 'No se encontró un mensaje coincidente para esa opción.'
             };
         }
 
-        const errMsg = (resp.data && resp.data.error) || `Error HTTP ${resp.statusCode} en Sonidayybot API.`;
-        return { success: false, error: errMsg };
+        return { success: false, error: 'No se encontró un mensaje coincidente para esa opción.' };
     } catch (err) {
-        return { success: false, error: `Error conectando con Sonidayybot: ${err.message}` };
+        return { success: false, error: 'No se pudo completar la consulta en este momento.' };
     }
 }
 
@@ -775,7 +774,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = '
         if (Date.now() + 3000 >= fin) break;
         await new Promise(r => setTimeout(r, 3000));
     }
-    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en Gmail.' };
+    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción.' };
 }
 
 // =========================================================================
@@ -1338,18 +1337,18 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
     }
 
     const emailLimpio = email.trim().toLowerCase();
-    const sonidayyData = await obtenerCorreosSonidayy();
-    const esCuentaSonidayy = sonidayyData.map.has(emailLimpio);
+    const correosData = await obtenerCorreosExternos();
+    const esCuentaExterna = correosData.map.has(emailLimpio);
 
     const etiqueta = OPCIONES_CORREO[opcionKey].label;
     await editarMensaje(
         chatId,
         messageId,
-        `⏳ <b>Buscando en ${esCuentaSonidayy ? 'Sonidayybot' : 'Gmail'} (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
+        `⏳ <b>Buscando código (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    const res = esCuentaSonidayy
-        ? await buscarEnSonidayyApi(emailLimpio, opcionKey)
+    const res = esCuentaExterna
+        ? await buscarEnApiExterna(emailLimpio, opcionKey)
         : await buscarEnGmailConEspera(email, opcionKey, platKey, 16);
     const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
@@ -1365,7 +1364,6 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
             `📌 Opción: <b>${etiqueta}</b>\n\n`;
         if (res.code) salida += `🔑 Código: <code>${res.code}</code>\n`;
         if (res.link) salida += `🔗 Enlace: ${res.link}\n`;
-        if (res.details) salida += `ℹ️ Detalle: <i>${res.details}</i>\n`;
         await editarMensaje(chatId, messageId, salida, botonReintentar(opcionKey, email, platKey));
     } else {
         await editarMensaje(
@@ -1471,8 +1469,7 @@ async function manejarMensaje(msg) {
                 `• <code>/asignar</code> — Asignación interactiva paso a paso\n` +
                 `• <code>/renovar @usuario correo@gmail.com</code> — Renueva ciclo\n` +
                 `• <code>/quitar @usuario correo@gmail.com</code> — Retira acceso\n` +
-                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver cuentas por plataforma\n` +
-                `• <code>/cuentas_sonidayy</code> — Ver cuentas asignadas en Sonidayybot (@UKFlixStore)`
+                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver cuentas por plataforma`
             );
         }
 
@@ -1499,25 +1496,6 @@ async function manejarMensaje(msg) {
             `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
             `• Envía el <b>correo autorizado</b> para consultar tu código.\n` +
             `• Usa <code>/mis_correos</code> para ver tus cuentas separadas por plataforma.`
-        );
-    }
-
-    if (cmd === '/cuentas_sonidayy') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede consultar las cuentas de Sonidayybot.');
-        }
-        const data = await obtenerCorreosSonidayy(true);
-        if (!data.emails.length) {
-            return enviarMensaje(chatId, '📭 No hay cuentas disponibles en Sonidayybot para @UKFlixStore.');
-        }
-        const lineas = data.emails.map(item => {
-            const estado = item.active ? '🟢 Activa' : '🔴 Vencida';
-            return `• <code>${item.email}</code> | Vence: <b>${isoADMY(item.expiry)}</b> (${estado})`;
-        });
-        return enviarMensajeLargo(
-            chatId,
-            `🔗 <b>CUENTAS DE @UKFlixStore EN SONIDAYYBOT (${data.emails.length}):</b>`,
-            lineas
         );
     }
 
