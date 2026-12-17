@@ -10,11 +10,6 @@ const path = require('path');
 // =========================================================================
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8NuI46rdSRdEOIMWnuzkU';
 const BOT_USERNAME_DISPLAY = process.env.BOT_USERNAME_DISPLAY || '@OasisProStoreBot';
-const PROVEEDOR_BOT_USERNAME = (process.env.PROVEEDOR_BOT_USERNAME || 'mylordhh_bot').replace(/^@/, '').toLowerCase();
-
-// API EXTERNA EMAAR GROUP (CATEGORÍAS EN INGLÉS)
-const EMAAR_API_BASE_URL = (process.env.EMAAR_API_BASE_URL || 'https://sonidayy.emaargroup.org').replace(/\/+$/, '');
-const EMAAR_API_TOKEN = process.env.EMAAR_API_TOKEN || 'rYoj9Jx5RLPpweU-3MXHte2sIlrfs-JMWDUcJtvk10s';
 
 const OWNERS_DEFAULT = ['mxndtjj', 'netflixaccesocomplemx', 'oasisprostore'];
 const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || '')
@@ -30,6 +25,10 @@ const OWNER_TELEGRAM_IDS_ENV = (process.env.OWNER_TELEGRAM_IDS || '')
 
 const GMAIL_USER = process.env.GMAIL_USER || 'darciogarces@gmail.com';
 const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
+
+// 🔗 Integración con Sonidayybot (solo cuentas y permisos asignados a @UKFlixStore / ID 8464887029)
+const SONIDAYY_API_URL = (process.env.SONIDAYY_API_URL || 'https://sonidayy.emaargroup.org').replace(/\/+$/, '');
+const SONIDAYY_API_KEY = (process.env.SONIDAYY_API_KEY || 'yKyRsGS80x2qZmMlvXmLFbXMDjP356xONLZvgfZJyFI').trim();
 
 const PLATAFORMAS = {
     NETFLIX: {
@@ -117,6 +116,7 @@ db.serialize(() => {
     db.run(`ALTER TABLE correos_asignados ADD COLUMN plataforma TEXT NOT NULL DEFAULT 'NETFLIX'`, () => {});
     db.run(`ALTER TABLE correos_asignados ADD COLUMN duracion_dias INTEGER NOT NULL DEFAULT 30`, () => {});
 
+    // Migración segura de índice único para permitir misma cuenta en Netflix y Disney+
     db.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='correos_asignados'`, (err, row) => {
         if (!err && row && row.sql && !/UNIQUE\s*\(\s*email\s*,\s*asignado_a\s*,\s*plataforma\s*\)/i.test(row.sql)) {
             db.serialize(() => {
@@ -153,18 +153,6 @@ db.serialize(() => {
     });
 
     db.run(`
-        CREATE TABLE IF NOT EXISTS codigos_proveedor (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            proveedor TEXT NOT NULL,
-            email TEXT NOT NULL,
-            codigo TEXT,
-            enlace TEXT,
-            detalle TEXT,
-            fecha_recibido DATETIME DEFAULT (datetime('now', 'localtime'))
-        )
-    `);
-
-    db.run(`
         CREATE TABLE IF NOT EXISTS historial_consultas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT,
@@ -191,237 +179,6 @@ db.serialize(() => {
         );
     }
 });
-
-// =========================================================================
-// 🌐 CLIENTE API EXTERNA (https://sonidayy.emaargroup.org) - EN INGLÉS
-// =========================================================================
-const MAPA_CATEGORIAS_API = {
-    temp_access: ['Household'],
-    signin_code: ['Login Code'],
-    new_login_request: ['TV Login'],
-    reset_password: ['Reset'],
-    verification_code: ['Verify Email', 'Verification Code After Login']
-};
-
-function emaarApiRequest(method, endpointPath, bodyObj = null) {
-    return new Promise((resolve, reject) => {
-        if (!EMAAR_API_TOKEN) {
-            return reject(new Error('Token de API no configurado.'));
-        }
-
-        const urlObj = new URL(`${EMAAR_API_BASE_URL}${endpointPath}`);
-        const payload = bodyObj ? JSON.stringify(bodyObj) : null;
-
-        const req = https.request(
-            {
-                hostname: urlObj.hostname,
-                port: urlObj.port || 443,
-                path: `${urlObj.pathname}${urlObj.search}`,
-                method,
-                headers: {
-                    'Authorization': `Bearer ${EMAAR_API_TOKEN}`,
-                    'Accept': 'application/json',
-                    ...(payload ? {
-                        'Content-Type': 'application/json',
-                        'Content-Length': Buffer.byteLength(payload)
-                    } : {})
-                },
-                timeout: 20000
-            },
-            (res) => {
-                let raw = '';
-                res.on('data', (chunk) => { raw += chunk; });
-                res.on('end', () => {
-                    let parsed = null;
-                    try {
-                        parsed = JSON.parse(raw);
-                    } catch (_) {
-                        parsed = raw;
-                    }
-                    if (res.statusCode >= 200 && res.statusCode < 300) {
-                        resolve({ ok: true, status: res.statusCode, data: parsed });
-                    } else {
-                        const msgError = (parsed && (parsed.message || parsed.error)) || `HTTP ${res.statusCode}`;
-                        resolve({ ok: false, status: res.statusCode, data: parsed, error: String(msgError) });
-                    }
-                });
-            }
-        );
-
-        req.on('error', reject);
-        req.on('timeout', () => {
-            req.destroy();
-            reject(new Error('Timeout al consultar la API externa'));
-        });
-
-        if (payload) req.write(payload);
-        req.end();
-    });
-}
-
-async function consultarApiEmails() {
-    return emaarApiRequest('GET', '/api/emails');
-}
-
-async function consultarApiPermissions() {
-    return emaarApiRequest('GET', '/api/permissions');
-}
-
-function extraerResultadoDesdePayloadApi(payload) {
-    if (!payload) return { code: null, link: null, details: null };
-
-    const obj = (typeof payload === 'object' && payload.data && typeof payload.data === 'object')
-        ? payload.data
-        : (typeof payload === 'object' ? payload : null);
-
-    let code = null;
-    let link = null;
-    let details = null;
-
-    if (obj) {
-        const candCode = obj.code ?? obj.login_code ?? obj.loginCode ?? obj.otp ?? obj.verification_code ?? null;
-        if (candCode !== null && candCode !== undefined && String(candCode).trim() !== '') {
-            code = String(candCode).trim();
-        }
-        const candLink = obj.link ?? obj.url ?? obj.reset_link ?? obj.login_link ?? null;
-        if (candLink && /^https?:\/\//i.test(String(candLink).trim())) {
-            link = String(candLink).trim();
-        }
-        const candDetail = obj.message ?? obj.email_time ?? obj.region ?? obj.status ?? null;
-        if (candDetail) details = String(candDetail).slice(0, 140);
-    }
-
-    const textoPlano = typeof payload === 'string' ? payload : JSON.stringify(payload);
-
-    if (!link) {
-        const urls = textoPlano.match(/https:\/\/[^\s"'<>\\]+/gi) || [];
-        if (urls.length) link = urls[0].replace(/\\u0026/g, '&').replace(/[)\],.;"]+$/, '');
-    }
-
-    if (!code) {
-        const sinUrls = textoPlano.replace(/https?:\/\/[^\s"'<>\\]+/gi, ' ');
-        const matchEtiqueta = sinUrls.match(/(?:code|login\s*code|otp)["'\s:=-]+([A-Za-z0-9]{4,10})/i);
-        if (matchEtiqueta) {
-            code = matchEtiqueta[1];
-        } else {
-            const codigos = sinUrls.match(/(?<![A-Za-z0-9_#.-])\d{4,8}(?![A-Za-z0-9_#.-])/g) || [];
-            code = codigos.find(c => {
-                if (c.length === 4) {
-                    const n = parseInt(c, 10);
-                    if (n >= 1990 && n <= 2035) return false;
-                }
-                return true;
-            }) || codigos[0] || null;
-        }
-    }
-
-    return {
-        code,
-        link,
-        details: details || 'API Emaar Group'
-    };
-}
-
-async function consultarApiFetch(email, opcionKey, plataformaKey = 'NETFLIX') {
-    const categoriasCandidatas = MAPA_CATEGORIAS_API[opcionKey] || [opcionKey];
-    const emailLimpio = email.trim().toLowerCase();
-    const plat = normalizarPlataforma(plataformaKey);
-
-    for (const cat of categoriasCandidatas) {
-        try {
-            const resp = await emaarApiRequest('POST', '/api/fetch', {
-                email: emailLimpio,
-                category: cat,
-                type: cat,
-                option: opcionKey,
-                platform: plat
-            });
-
-            console.log(`📡 POST /api/fetch (${emailLimpio}, cat="${cat}") -> HTTP ${resp.status}:`, JSON.stringify(resp.data).slice(0, 400));
-
-            if (!resp.ok) continue;
-            if (!resp.data) continue;
-
-            const extraido = extraerResultadoDesdePayloadApi(resp.data);
-            if (extraido.code || extraido.link) {
-                return {
-                    success: true,
-                    code: extraido.code,
-                    link: extraido.link,
-                    details: `${extraido.details} [${cat}]`
-                };
-            }
-        } catch (err) {
-            console.error(`⚠️ Error POST /api/fetch (${cat}):`, err.message);
-        }
-    }
-
-    return { success: false };
-}
-
-// =========================================================================
-// 📡 ESPEJO DE MENSAJES DEL PROVEEDOR (@mylordhh_bot)
-// =========================================================================
-function extraerUrlsDeReplyMarkup(replyMarkup) {
-    const urls = [];
-    if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard)) return urls;
-    for (const fila of replyMarkup.inline_keyboard) {
-        if (!Array.isArray(fila)) continue;
-        for (const btn of fila) {
-            if (btn && typeof btn.url === 'string' && /^https?:\/\//i.test(btn.url)) {
-                urls.push(btn.url.trim());
-            }
-        }
-    }
-    return urls;
-}
-
-function esMensajeDeProveedor(msg) {
-    if (!msg) return false;
-    const forwardOrigin = msg.forward_origin;
-    if (forwardOrigin && forwardOrigin.sender_user && String(forwardOrigin.sender_user.username || '').toLowerCase() === PROVEEDOR_BOT_USERNAME) {
-        return true;
-    }
-    if (msg.forward_from && String(msg.forward_from.username || '').toLowerCase() === PROVEEDOR_BOT_USERNAME) {
-        return true;
-    }
-    const txt = `${msg.text || ''}\n${msg.caption || ''}`;
-    return /UKFlix Store|PASSWORD RESET WILL BE IN ATTACHED BUTTON|OPEN LINK/i.test(txt);
-}
-
-async function registrarMensajeProveedor(msg) {
-    const textoFull = `${msg.text || ''}\n${msg.caption || ''}`.trim();
-    const emails = [...new Set((textoFull.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
-    if (!emails.length) return null;
-
-    const urlsBoton = extraerUrlsDeReplyMarkup(msg.reply_markup);
-    const urlsTexto = textoFull.match(/https?:\/\/[^\s"'<>]+/gi) || [];
-    const enlace = urlsBoton[0] || urlsTexto[0] || null;
-
-    const sinUrls = textoFull.replace(/https?:\/\/[^\s"'<>]+/gi, ' ');
-    const matchCodigo = sinUrls.match(/(?<![A-Za-z0-9_#.-])\d{4,8}(?![A-Za-z0-9_#.-])/);
-    const codigo = matchCodigo ? matchCodigo[0] : null;
-
-    const detalleMatch = textoFull.match(/(PASSWORD RESET[^\n]*|Country:[^\n]*)/i);
-    const detalle = detalleMatch ? detalleMatch[0].trim() : null;
-
-    for (const email of emails) {
-        await dbRun(
-            `INSERT INTO codigos_proveedor (proveedor, email, codigo, enlace, detalle)
-             VALUES (?, ?, ?, ?, ?)`,
-            [PROVEEDOR_BOT_USERNAME, email, codigo, enlace, detalle]
-        );
-    }
-
-    return { emails, codigo, enlace, detalle };
-}
-
-async function buscarUltimoProveedor(email) {
-    return dbGet(
-        `SELECT * FROM codigos_proveedor WHERE LOWER(email) = ? ORDER BY id DESC LIMIT 1`,
-        [email.trim().toLowerCase()]
-    );
-}
 
 // =========================================================================
 // 💬 SESIONES INTERACTIVAS PARA /asignar + PARSER DE RESUMEN
@@ -567,7 +324,129 @@ function usuarioPuedeUsarOpcion(rol, opcionKey) {
 }
 
 // =========================================================================
-// 🧠 CLASIFICACIÓN Y EXTRACCIÓN POR PLATAFORMA (ESPAÑOL + MULTIIDIOMA EN GMAIL)
+// 🔗 CLIENTE API SONIDAYYBOT (SOLO CUENTAS DE @UKFlixStore / 8464887029)
+// =========================================================================
+let cacheCorreosSonidayy = { timestamp: 0, emails: [], map: new Map() };
+
+function sonidayyApiRequest(method, apiPath, bodyObj = null) {
+    return new Promise((resolve, reject) => {
+        if (!SONIDAYY_API_URL || !SONIDAYY_API_KEY) {
+            return reject(new Error('SONIDAYY_API_URL o SONIDAYY_API_KEY no configurados.'));
+        }
+        const urlObj = new URL(`${SONIDAYY_API_URL}${apiPath}`);
+        const payload = bodyObj ? JSON.stringify(bodyObj) : null;
+        const headers = {
+            'X-Api-Key': SONIDAYY_API_KEY
+        };
+        if (payload) {
+            headers['Content-Type'] = 'application/json';
+            headers['Content-Length'] = Buffer.byteLength(payload);
+        }
+
+        const req = https.request(
+            {
+                hostname: urlObj.hostname,
+                port: urlObj.port || 443,
+                path: urlObj.pathname + urlObj.search,
+                method,
+                headers,
+                timeout: 35000
+            },
+            (res) => {
+                let raw = '';
+                res.on('data', (chunk) => { raw += chunk; });
+                res.on('end', () => {
+                    try {
+                        resolve({ statusCode: res.statusCode, data: JSON.parse(raw) });
+                    } catch (_) {
+                        resolve({ statusCode: res.statusCode, data: null });
+                    }
+                });
+            }
+        );
+        req.on('error', reject);
+        req.on('timeout', () => {
+            req.destroy();
+            reject(new Error('Timeout consultando Sonidayybot API'));
+        });
+        if (payload) req.write(payload);
+        req.end();
+    });
+}
+
+async function obtenerCorreosSonidayy(forzar = false) {
+    if (!SONIDAYY_API_KEY) return { emails: [], map: new Map() };
+    const ahora = Date.now();
+    if (!forzar && ahora - cacheCorreosSonidayy.timestamp < 60000 && cacheCorreosSonidayy.map.size > 0) {
+        return cacheCorreosSonidayy;
+    }
+    try {
+        const resp = await sonidayyApiRequest('GET', '/api/emails');
+        if (resp.statusCode === 200 && resp.data && Array.isArray(resp.data.emails)) {
+            const map = new Map();
+            for (const item of resp.data.emails) {
+                if (item && item.email) {
+                    map.set(String(item.email).trim().toLowerCase(), item);
+                }
+            }
+            cacheCorreosSonidayy = { timestamp: ahora, emails: resp.data.emails, map };
+            return cacheCorreosSonidayy;
+        }
+    } catch (err) {
+        console.error('⚠️ Error obteniendo correos de Sonidayybot:', err.message);
+    }
+    return cacheCorreosSonidayy;
+}
+
+function mapearOpcionASonidayy(opcionKey) {
+    const mapa = {
+        temp_access: 'household',
+        signin_code: 'login_code',
+        new_login_request: 'tv_login',
+        reset_password: 'reset',
+        verification_code: 'verification_after_login'
+    };
+    return mapa[opcionKey] || null;
+}
+
+async function buscarEnSonidayyApi(correoCuenta, opcionKey) {
+    const choice = mapearOpcionASonidayy(opcionKey);
+    if (!choice) {
+        return { success: false, error: 'Opción no compatible con Sonidayybot API.' };
+    }
+
+    const emailLimpio = correoCuenta.trim().toLowerCase();
+    try {
+        const resp = await sonidayyApiRequest('POST', '/api/fetch', {
+            email: emailLimpio,
+            choice
+        });
+
+        if (resp.statusCode === 200 && resp.data && resp.data.results && resp.data.results[emailLimpio]) {
+            const entry = resp.data.results[emailLimpio];
+            if (entry.found) {
+                return {
+                    success: true,
+                    code: entry.code || null,
+                    link: entry.link || null,
+                    details: entry.country ? `Región: ${entry.country}` : null
+                };
+            }
+            return {
+                success: false,
+                error: entry.content || 'No se encontró un mensaje coincidente en Sonidayybot.'
+            };
+        }
+
+        const errMsg = (resp.data && resp.data.error) || `Error HTTP ${resp.statusCode} en Sonidayybot API.`;
+        return { success: false, error: errMsg };
+    } catch (err) {
+        return { success: false, error: `Error conectando con Sonidayybot: ${err.message}` };
+    }
+}
+
+// =========================================================================
+// 🧠 CLASIFICACIÓN Y EXTRACCIÓN POR PLATAFORMA (NETFLIX Y DISNEY+)
 // =========================================================================
 function convertirDigitosOccidentales(str) {
     return String(str || '')
@@ -659,31 +538,31 @@ function detectarTipoCorreoNetflix(textoCombinado, enlaces = []) {
 
     if (
         tieneEnlaceReset ||
-        /(restablec[eé](\s*tu)?\s*contrase[ñn]a|cambiar\s*(tu)?\s*contrase[ñn]a|reset\s*(your\s*)?password|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*|votre\s*)?mot\s*de\s*passe|password\s*reset)/i.test(t)
+        /(reset\s*(your\s*)?password|restablec[eé](\s*tu)?\s*contrase[ñn]a|redefinir\s*(a\s*)?senha|r[eé]initialiser\s*(le\s*|votre\s*)?mot\s*de\s*passe|إعادة\s*تعيين\s*كلمة\s*المرور|password\s*reset)/i.test(t)
     ) {
         return 'reset_password';
     }
 
     if (
-        /(nueva\s*solicitud\s*de\s*inicio\s*de\s*sesi[oó]n|aprueba\s*la\s*nueva\s*solicitud|new\s*sign-?in\s*request|approve\s*sign-?in|nova\s*solicita[cç][aã]o\s*de\s*login|nouvelle\s*demande\s*de\s*connexion)/i.test(t)
+        /(nueva\s*solicitud\s*de\s*inicio\s*de\s*sesi[oó]n|aprueba\s*la\s*nueva\s*solicitud|new\s*sign-?in\s*request|approve\s*sign-?in|nova\s*solicita[cç][aã]o\s*de\s*login|nouvelle\s*demande\s*de\s*connexion|طلب\s*تسجيل\s*دخول\s*جديد)/i.test(t)
     ) {
         return 'new_login_request';
     }
 
     if (
-        /(c[oó]digo\s*de\s*acceso\s*temporal|acceso\s*temporal|acesso\s*tempor[aá]rio|temporary\s*access\s*code|acc[eè]s\s*temporaire)/i.test(t)
+        /(c[oó]digo\s*de\s*acceso\s*temporal|acesso\s*tempor[aá]rio|temporary\s*access\s*code|acc[eè]s\s*temporaire|رمز\s*الوصول\s*المؤقت)/i.test(t)
     ) {
         return 'temp_access';
     }
 
     if (
-        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|confirme\s*com\s*o\s*c[oó]digo|ingresa\s*este\s*c[oó]digo\s*de\s*verificaci[oó]n)/i.test(t)
+        /(c[oó]digo\s*de\s*verifica[cç][aã]o|verification\s*code|code\s*de\s*v[eé]rification|رمز\s*التحقق|confirme\s*com\s*o\s*c[oó]digo|ingresa\s*este\s*c[oó]digo\s*de\s*verificaci[oó]n)/i.test(t)
     ) {
         return 'verification_code';
     }
 
     if (
-        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion)/i.test(t)
+        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
     ) {
         return 'signin_code';
     }
@@ -768,7 +647,7 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
     if (opcionKey === 'reset_password') {
         const botonReset =
             enlaces.find(e => /\/password(\?|$|\/)|nftoken=/i.test(e.url)) ||
-            enlaces.find(e => /restablecer|reset|password|senha|mot de passe/i.test(e.label)) ||
+            enlaces.find(e => /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)) ||
             enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
 
         if (botonReset) {
@@ -780,7 +659,7 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
     if (opcionKey === 'new_login_request') {
         if (tipoCorreo !== 'new_login_request') return { success: false };
         const botonAprobar = enlaces.find(e =>
-            /aprobar|approve|aprovar|approuver/i.test(e.label)
+            /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
         ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || enlaces[0];
 
         if (botonAprobar) {
@@ -884,10 +763,7 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey, plataformaKey = 'NETF
     }
 }
 
-async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = 'NETFLIX', maxSegundos = 10) {
-    const apiRes = await consultarApiFetch(correoCuenta, opcionKey, plataformaKey);
-    if (apiRes.success) return apiRes;
-
+async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = 'NETFLIX', maxSegundos = 16) {
     const fin = Date.now() + maxSegundos * 1000;
     while (Date.now() < fin) {
         try {
@@ -899,18 +775,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = '
         if (Date.now() + 3000 >= fin) break;
         await new Promise(r => setTimeout(r, 3000));
     }
-
-    const prov = await buscarUltimoProveedor(correoCuenta);
-    if (prov && (prov.codigo || prov.enlace)) {
-        return {
-            success: true,
-            code: prov.codigo || null,
-            link: prov.enlace || null,
-            details: `Espejo @${prov.proveedor} (${prov.fecha_recibido})`
-        };
-    }
-
-    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en API, Gmail ni espejo del proveedor.' };
+    return { success: false, error: 'No se encontró un mensaje coincidente para esa opción en Gmail.' };
 }
 
 // =========================================================================
@@ -1472,14 +1337,20 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
         return editarMensaje(chatId, messageId, accesoCorreo.motivo);
     }
 
+    const emailLimpio = email.trim().toLowerCase();
+    const sonidayyData = await obtenerCorreosSonidayy();
+    const esCuentaSonidayy = sonidayyData.map.has(emailLimpio);
+
     const etiqueta = OPCIONES_CORREO[opcionKey].label;
     await editarMensaje(
         chatId,
         messageId,
-        `⏳ <b>Buscando en API, Gmail y espejo (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
+        `⏳ <b>Buscando en ${esCuentaSonidayy ? 'Sonidayybot' : 'Gmail'} (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    const res = await buscarEnGmailConEspera(email, opcionKey, platKey, 10);
+    const res = esCuentaSonidayy
+        ? await buscarEnSonidayyApi(emailLimpio, opcionKey)
+        : await buscarEnGmailConEspera(email, opcionKey, platKey, 16);
     const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
     await dbRun(
@@ -1510,12 +1381,12 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
 // 📩 MANEJO DE COMANDOS Y MENSAJES DE TELEGRAM
 // =========================================================================
 async function manejarMensaje(msg) {
-    if (!msg || (!msg.text && !msg.caption)) return;
+    if (!msg || !msg.text) return;
 
     const chatId = msg.chat.id;
     const fromUser = msg.from || {};
     const username = normalizarUsername(fromUser.username);
-    const texto = String(msg.text || msg.caption || '').trim();
+    const texto = msg.text.trim();
     const primerEspacio = texto.indexOf(' ');
     const cmd = (primerEspacio === -1 ? texto : texto.slice(0, primerEspacio)).toLowerCase();
     const restoTexto = primerEspacio === -1 ? '' : texto.slice(primerEspacio + 1).trim();
@@ -1527,20 +1398,6 @@ async function manejarMensaje(msg) {
             return enviarMensaje(chatId, '⚠️ Debes tener un <b>@usuario</b> configurado en Telegram para acceder.');
         }
         return enviarMensaje(chatId, `⛔ Acceso denegado para <b>@${username}</b>. Solicita alta al administrador.`);
-    }
-
-    if (usuario.rol === 'OWNER' && esMensajeDeProveedor(msg)) {
-        const guardado = await registrarMensajeProveedor(msg);
-        if (guardado) {
-            return enviarMensaje(
-                chatId,
-                `📡 <b>ESPEJO PROVEEDOR (@${PROVEEDOR_BOT_USERNAME}) REGISTRADO</b>\n` +
-                `- 📧 Correo(s): <code>${guardado.emails.join(', ')}</code>\n` +
-                (guardado.codigo ? `- 🔑 Código: <code>${guardado.codigo}</code>\n` : '') +
-                (guardado.enlace ? `- 🔗 Enlace: ${guardado.enlace}\n` : '') +
-                (guardado.detalle ? `- ℹ️ Detalle: <i>${guardado.detalle}</i>` : '')
-            );
-        }
     }
 
     const sesKey = claveSesion(chatId, fromUser.id);
@@ -1604,9 +1461,7 @@ async function manejarMensaje(msg) {
                 chatId,
                 `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
                 `Bienvenido, <b>@${usuario.username}</b>\n` +
-                `📺 Plataformas activas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n` +
-                `📡 Espejo proveedor: <b>@${PROVEEDOR_BOT_USERNAME}</b>\n` +
-                `🌐 API: <code>${EMAAR_API_BASE_URL}</code>\n\n` +
+                `📺 Plataformas activas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
                 `<b>1. Gestión de Administradores y Usuarios:</b>\n` +
                 `• <code>/crear_subadmin @usuario</code> — Crea segundo administrador\n` +
                 `• <code>/crear_cliente @usuario</code> — Crea cliente directo\n` +
@@ -1616,10 +1471,8 @@ async function manejarMensaje(msg) {
                 `• <code>/asignar</code> — Asignación interactiva paso a paso\n` +
                 `• <code>/renovar @usuario correo@gmail.com</code> — Renueva ciclo\n` +
                 `• <code>/quitar @usuario correo@gmail.com</code> — Retira acceso\n` +
-                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver cuentas por plataforma\n\n` +
-                `<b>3. API Externa:</b>\n` +
-                `• <code>/api_emails</code> — Lista correos de la API\n` +
-                `• <code>/api_permisos</code> — Lista categorías de la API`
+                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver cuentas por plataforma\n` +
+                `• <code>/cuentas_sonidayy</code> — Ver cuentas asignadas en Sonidayybot (@UKFlixStore)`
             );
         }
 
@@ -1649,44 +1502,23 @@ async function manejarMensaje(msg) {
         );
     }
 
-    if (cmd === '/api_emails') {
+    if (cmd === '/cuentas_sonidayy') {
         if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede consultar /api_emails.');
+            return enviarMensaje(chatId, '⛔ Solo el Dueño puede consultar las cuentas de Sonidayybot.');
         }
-        try {
-            const resp = await consultarApiEmails();
-            if (!resp.ok) {
-                return enviarMensaje(chatId, `⚠️ Error API (<code>/api/emails</code>): ${resp.error}`);
-            }
-            const rawStr = typeof resp.data === 'string' ? resp.data : JSON.stringify(resp.data);
-            const emailsApi = [...new Set((rawStr.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
-            if (emailsApi.length) {
-                return enviarMensajeLargo(
-                    chatId,
-                    `🔹 <b>Correos en API (${emailsApi.length}):</b>`,
-                    emailsApi.map(em => `• <code>${em}</code>`)
-                );
-            }
-            return enviarMensaje(chatId, `🔹 <b>Respuesta /api/emails:</b>\n<code>${rawStr.slice(0, 3000)}</code>`);
-        } catch (err) {
-            return enviarMensaje(chatId, `⚠️ Error al conectar con la API: ${err.message}`);
+        const data = await obtenerCorreosSonidayy(true);
+        if (!data.emails.length) {
+            return enviarMensaje(chatId, '📭 No hay cuentas disponibles en Sonidayybot para @UKFlixStore.');
         }
-    }
-
-    if (cmd === '/api_permisos') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede consultar /api_permisos.');
-        }
-        try {
-            const resp = await consultarApiPermissions();
-            if (!resp.ok) {
-                return enviarMensaje(chatId, `⚠️ Error API (<code>/api/permissions</code>): ${resp.error}`);
-            }
-            const rawStr = typeof resp.data === 'string' ? resp.data : JSON.stringify(resp.data, null, 2);
-            return enviarMensaje(chatId, `🔹 <b>Categorías / Permisos en API:</b>\n<code>${rawStr.slice(0, 3200)}</code>`);
-        } catch (err) {
-            return enviarMensaje(chatId, `⚠️ Error al conectar con la API: ${err.message}`);
-        }
+        const lineas = data.emails.map(item => {
+            const estado = item.active ? '🟢 Activa' : '🔴 Vencida';
+            return `• <code>${item.email}</code> | Vence: <b>${isoADMY(item.expiry)}</b> (${estado})`;
+        });
+        return enviarMensajeLargo(
+            chatId,
+            `🔗 <b>CUENTAS DE @UKFlixStore EN SONIDAYYBOT (${data.emails.length}):</b>`,
+            lineas
+        );
     }
 
     if (cmd === '/crear_subadmin') {
@@ -2066,7 +1898,7 @@ async function manejarCallback(cb) {
                 return responderCallback(cb.id, '⛔ Correo no autorizado o vencido.', true);
             }
 
-            await responderCallback(cb.id, 'Buscando código...');
+            await responderCallback(cb.id, 'Buscando...');
             await ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcionKey, plataformaKey);
         }
     }
