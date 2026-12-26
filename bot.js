@@ -26,7 +26,7 @@ const OWNER_TELEGRAM_IDS_ENV = (process.env.OWNER_TELEGRAM_IDS || '')
 const GMAIL_USER = process.env.GMAIL_USER || 'darciogarces@gmail.com';
 const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
 
-// 🔗 Integración con Sonidayybot (solo cuentas y permisos asignados a @UKFlixStore / ID 8464887029)
+// 🔗 Integración externa
 const SONIDAYY_API_URL = (process.env.SONIDAYY_API_URL || 'https://sonidayy.emaargroup.org').replace(/\/+$/, '');
 const SONIDAYY_API_KEY = (process.env.SONIDAYY_API_KEY || 'yKyRsGS80x2qZmMlvXmLFbXMDjP356xONLZvgfZJyFI').trim();
 
@@ -116,7 +116,6 @@ db.serialize(() => {
     db.run(`ALTER TABLE correos_asignados ADD COLUMN plataforma TEXT NOT NULL DEFAULT 'NETFLIX'`, () => {});
     db.run(`ALTER TABLE correos_asignados ADD COLUMN duracion_dias INTEGER NOT NULL DEFAULT 30`, () => {});
 
-    // Migración segura de índice único para permitir misma cuenta en Netflix y Disney+
     db.get(`SELECT sql FROM sqlite_master WHERE type='table' AND name='correos_asignados'`, (err, row) => {
         if (!err && row && row.sql && !/UNIQUE\s*\(\s*email\s*,\s*asignado_a\s*,\s*plataforma\s*\)/i.test(row.sql)) {
             db.serialize(() => {
@@ -181,12 +180,32 @@ db.serialize(() => {
 });
 
 // =========================================================================
-// 💬 SESIONES INTERACTIVAS PARA /asignar + PARSER DE RESUMEN
+// 💬 SESIONES INTERACTIVAS PARA TODOS LOS BOTONES Y COMANDOS
 // =========================================================================
-const sesionesAsignar = new Map();
+const sesionesChat = new Map();
 
 function claveSesion(chatId, telegramId) {
     return `${chatId}:${telegramId}`;
+}
+
+function pieFinConversacion() {
+    return `\n\n━━━━━━━━━━━━━━━━━━━━\n💡 Presiona /start para volver a ver todas las opciones.`;
+}
+
+function tecladoVolverMenu() {
+    return {
+        inline_keyboard: [
+            [{ text: '🏠 Volver al menú (/start)', callback_data: 'menu|inicio' }]
+        ]
+    };
+}
+
+function tecladoCancelarFlujo() {
+    return {
+        inline_keyboard: [
+            [{ text: '❌ Cancelar', callback_data: 'flujo_cancel' }]
+        ]
+    };
 }
 
 function extraerSesionDesdeTextoResumen(textoMensaje) {
@@ -199,6 +218,7 @@ function extraerSesionDesdeTextoResumen(textoMensaje) {
     if (!emails.length || !matchUser) return null;
 
     return {
+        tipo: 'ASIGNAR',
         emails,
         usuarioObjetivo: matchUser[1].toLowerCase(),
         plataforma: matchPlat ? normalizarPlataforma(matchPlat[1]) : 'NETFLIX',
@@ -254,7 +274,7 @@ function calcularDiasRestantes(vencimientoISO) {
 }
 
 // =========================================================================
-// 🔎 EXTRACTOR MASIVO DE CORREOS Y @USUARIO (SIN LÍMITE)
+// 🔎 EXTRACTOR DE CORREOS Y @USUARIO
 // =========================================================================
 function extraerEmailsYUsuarioObjetivo(textoSinComando) {
     const emailsRaw = textoSinComando.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
@@ -439,7 +459,7 @@ async function buscarEnApiExterna(correoCuenta, opcionKey) {
         }
 
         return { success: false, error: 'No se encontró un mensaje coincidente para esa opción.' };
-    } catch (err) {
+    } catch (_) {
         return { success: false, error: 'No se pudo completar la consulta en este momento.' };
     }
 }
@@ -601,18 +621,12 @@ function analizarCorreoDisney(mail, opcionKey) {
     }
 
     const codigos6 = extraerCodigosNumericos(cuerpo, 6);
-    if (codigos6.length > 0) {
-        return { success: true, code: codigos6[0], link: null };
-    }
+    if (codigos6.length > 0) return { success: true, code: codigos6[0], link: null };
 
     const codigos4 = extraerCodigosNumericos(cuerpo, 4);
-    if (codigos4.length > 0) {
-        return { success: true, code: codigos4[0], link: null };
-    }
+    if (codigos4.length > 0) return { success: true, code: codigos4[0], link: null };
 
-    if (enlaces.length > 0) {
-        return { success: true, code: null, link: enlaces[0].url };
-    }
+    if (enlaces.length > 0) return { success: true, code: null, link: enlaces[0].url };
 
     return { success: false };
 }
@@ -649,9 +663,7 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
             enlaces.find(e => /restablecer|reset|password|senha|mot de passe|إعادة تعيين/i.test(e.label)) ||
             enlaces.find(e => /password|reset|loginhelp/i.test(e.url));
 
-        if (botonReset) {
-            return { success: true, code: null, link: botonReset.url };
-        }
+        if (botonReset) return { success: true, code: null, link: botonReset.url };
         return { success: false };
     }
 
@@ -661,42 +673,32 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
             /aprobar|approve|aprovar|approuver|موافقة/i.test(e.label)
         ) || enlaces.find(e => /approve|login|verify|travel|household/i.test(e.url)) || enlaces[0];
 
-        if (botonAprobar) {
-            return { success: true, code: null, link: botonAprobar.url };
-        }
+        if (botonAprobar) return { success: true, code: null, link: botonAprobar.url };
         return { success: false };
     }
 
     if (opcionKey === 'temp_access') {
         if (tipoCorreo !== 'temp_access') return { success: false };
         const codigos = extraerCodigosNumericos(cuerpoSinPie, 4);
-        if (codigos.length > 0) {
-            return { success: true, code: codigos[0], link: null };
-        }
+        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
         const enlaceTemp = enlaces.find(e =>
             /travel|household|update-primary-location|temporary/i.test(e.url + ' ' + e.label)
         ) || enlaces[0];
-        if (enlaceTemp) {
-            return { success: true, code: null, link: enlaceTemp.url };
-        }
+        if (enlaceTemp) return { success: true, code: null, link: enlaceTemp.url };
         return { success: false };
     }
 
     if (opcionKey === 'signin_code') {
         if (tipoCorreo !== 'signin_code') return { success: false };
         const codigos = extraerCodigosNumericos(cuerpoSinPie, 4);
-        if (codigos.length > 0) {
-            return { success: true, code: codigos[0], link: null };
-        }
+        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
         return { success: false };
     }
 
     if (opcionKey === 'verification_code') {
         if (tipoCorreo !== 'verification_code') return { success: false };
         const codigos = extraerCodigosNumericos(cuerpoSinPie, 6);
-        if (codigos.length > 0) {
-            return { success: true, code: codigos[0], link: null };
-        }
+        if (codigos.length > 0) return { success: true, code: codigos[0], link: null };
         return { success: false };
     }
 
@@ -979,7 +981,7 @@ function enviarMensaje(chatId, text, replyMarkup = null) {
     return tgApi('sendMessage', payload);
 }
 
-async function enviarMensajeLargo(chatId, encabezado, lineas, pie = '') {
+async function enviarMensajeLargo(chatId, encabezado, lineas, pie = '', replyMarkupFinal = null) {
     const MAX_LEN = 3600;
     let bloque = encabezado ? `${encabezado}\n\n` : '';
 
@@ -994,14 +996,14 @@ async function enviarMensajeLargo(chatId, encabezado, lineas, pie = '') {
     if (pie) {
         if ((bloque + '\n' + pie).length > MAX_LEN) {
             if (bloque.trim()) await enviarMensaje(chatId, bloque.trim());
-            await enviarMensaje(chatId, pie.trim());
+            await enviarMensaje(chatId, pie.trim(), replyMarkupFinal);
             return;
         }
         bloque += `\n${pie}`;
     }
 
     if (bloque.trim()) {
-        await enviarMensaje(chatId, bloque.trim());
+        await enviarMensaje(chatId, bloque.trim(), replyMarkupFinal);
     }
 }
 
@@ -1020,8 +1022,81 @@ function responderCallback(callbackQueryId, text = '', showAlert = false) {
 }
 
 // =========================================================================
-// 🎛️ BOTONES MODERNOS POR PLATAFORMA Y ROL
+// 🎛️ MENÚ PRINCIPAL CON BOTONES POR ROL (IGUAL QUE AL ENVIAR UN CORREO)
 // =========================================================================
+function construirMenuPrincipal(usuario) {
+    if (usuario.rol === 'OWNER') {
+        return {
+            texto:
+                `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
+                `Bienvenido, <b>@${usuario.username}</b>\n` +
+                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
+                `Selecciona una opción o envía directamente un <b>correo</b>:`,
+            teclado: {
+                inline_keyboard: [
+                    [
+                        { text: '➕ Crear cliente', callback_data: 'menu|crear_cliente' },
+                        { text: '🛡️ Crear subadmin', callback_data: 'menu|crear_subadmin' }
+                    ],
+                    [
+                        { text: '📧 Asignar correo', callback_data: 'menu|asignar' },
+                        { text: '🔄 Renovar cuenta', callback_data: 'menu|renovar' }
+                    ],
+                    [
+                        { text: '🗑️ Quitar correo', callback_data: 'menu|quitar' },
+                        { text: '🚫 Desactivar usuario', callback_data: 'menu|eliminar_usuario' }
+                    ],
+                    [
+                        { text: '📋 Ver cuentas', callback_data: 'menu|cuentas' },
+                        { text: '👥 Ver usuarios', callback_data: 'menu|usuarios' }
+                    ]
+                ]
+            }
+        };
+    }
+
+    if (usuario.rol === 'SUBADMIN') {
+        return {
+            texto:
+                `🛡️ <b>PANEL ADMINISTRADOR – OASIS PROSTORE</b>\n` +
+                `Usuario: <b>@${usuario.username}</b>\n` +
+                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
+                `Selecciona una opción o envía directamente un <b>correo</b>:`,
+            teclado: {
+                inline_keyboard: [
+                    [
+                        { text: '➕ Crear cliente', callback_data: 'menu|crear_cliente' },
+                        { text: '👥 Mis clientes', callback_data: 'menu|mis_clientes' }
+                    ],
+                    [
+                        { text: '📧 Asignar correo', callback_data: 'menu|asignar' },
+                        { text: '🗑️ Quitar correo', callback_data: 'menu|quitar' }
+                    ],
+                    [
+                        { text: '🚫 Desactivar cliente', callback_data: 'menu|eliminar_cliente' },
+                        { text: '📬 Mis correos', callback_data: 'menu|mis_correos' }
+                    ]
+                ]
+            }
+        };
+    }
+
+    return {
+        texto:
+            `👤 <b>OASIS PROSTORE – CLIENTE</b>\n` +
+            `Usuario: <b>@${usuario.username}</b>\n` +
+            `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
+            `Envía tu <b>correo autorizado</b> para sacar el código o elige una opción:`,
+        teclado: {
+            inline_keyboard: [
+                [
+                    { text: '📬 Mis correos activos', callback_data: 'menu|mis_correos' }
+                ]
+            ]
+        }
+    };
+}
+
 function construirTecladoPlataformasAsignar() {
     return {
         inline_keyboard: [
@@ -1030,7 +1105,7 @@ function construirTecladoPlataformasAsignar() {
                 { text: '🔵 Disney+', callback_data: 'asig_plat|DISNEY' }
             ],
             [
-                { text: '❌ Cancelar', callback_data: 'asig_cancel' }
+                { text: '❌ Cancelar', callback_data: 'flujo_cancel' }
             ]
         ]
     };
@@ -1041,7 +1116,7 @@ function construirTecladoConfirmarAsignar() {
         inline_keyboard: [
             [
                 { text: '✅ Confirmar asignación', callback_data: 'asig_confirm' },
-                { text: '❌ Cancelar', callback_data: 'asig_cancel' }
+                { text: '❌ Cancelar', callback_data: 'flujo_cancel' }
             ]
         ]
     };
@@ -1062,6 +1137,9 @@ function construirTecladoOpciones(rol, email, plataformaKey = 'NETFLIX') {
                 ],
                 [
                     { text: OPCIONES_CORREO.verification_code.boton, callback_data: `op|${plat}|verification_code|${email}` }
+                ],
+                [
+                    { text: '🏠 Volver al menú (/start)', callback_data: 'menu|inicio' }
                 ]
             ]
         };
@@ -1075,6 +1153,9 @@ function construirTecladoOpciones(rol, email, plataformaKey = 'NETFLIX') {
             ],
             [
                 { text: OPCIONES_CORREO.new_login_request.boton, callback_data: `op|${plat}|new_login_request|${email}` }
+            ],
+            [
+                { text: '🏠 Volver al menú (/start)', callback_data: 'menu|inicio' }
             ]
         ]
     };
@@ -1084,50 +1165,53 @@ function botonReintentar(opcionKey, email, plataformaKey = 'NETFLIX') {
     const plat = normalizarPlataforma(plataformaKey);
     return {
         inline_keyboard: [
-            [{ text: '🔄 Consultar de nuevo', callback_data: `op|${plat}|${opcionKey}|${email}` }]
+            [{ text: '🔄 Consultar de nuevo', callback_data: `op|${plat}|${opcionKey}|${email}` }],
+            [{ text: '🏠 Volver al menú (/start)', callback_data: 'menu|inicio' }]
         ]
     };
 }
 
 // =========================================================================
-// 🧩 ASISTENTE INTERACTIVO DE /asignar
+// 🧩 FLUJOS INTERACTIVOS PASO A PASO (SIN COMANDOS LARGOS)
 // =========================================================================
-async function iniciarFlujoAsignar(chatId, fromUser, usuario, restoTexto = '') {
+async function iniciarFlujoAsignar(chatId, fromUser, usuario, restoTexto = '', editarMsgId = null) {
     const key = claveSesion(chatId, fromUser.id);
     const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(restoTexto);
 
+    const responder = (txt, markup) =>
+        editarMsgId ? editarMensaje(chatId, editarMsgId, txt, markup) : enviarMensaje(chatId, txt, markup);
+
     if (emails.length > 0 && usuarioObjetivo) {
-        sesionesAsignar.set(key, {
+        sesionesChat.set(key, {
+            tipo: 'ASIGNAR',
             paso: 'ESPERANDO_PLATAFORMA',
             emails,
             usuarioObjetivo,
             plataforma: null,
             duracionDias: 30
         });
-        await enviarMensaje(
-            chatId,
-            `👑 <b>JEFE, ENVÍAME EL CORREO QUE DESEAS ASIGNAR Y EL USUARIO AL QUE QUIERES ENTREGÁRSELO.</b>\n\n` +
-            `✅ Correo(s) detectado(s): <code>${emails.join(', ')}</code>\n` +
-            `✅ Usuario destino: <b>@${usuarioObjetivo}</b>\n\n` +
-            `<b>3. Selecciona la plataforma:</b>`,
+        return responder(
+            `📧 Correo(s): <code>${emails.join(', ')}</code>\n` +
+            `👤 Usuario destino: <b>@${usuarioObjetivo}</b>\n\n` +
+            `<b>Selecciona la plataforma:</b>`,
             construirTecladoPlataformasAsignar()
         );
-        return;
     }
 
-    sesionesAsignar.set(key, {
-        paso: 'ESPERANDO_CORREO_Y_USUARIO',
-        emails: emails.length ? emails : [],
-        usuarioObjetivo: usuarioObjetivo || null,
+    sesionesChat.set(key, {
+        tipo: 'ASIGNAR',
+        paso: 'ESPERANDO_CORREO',
+        emails: [],
+        usuarioObjetivo: null,
         plataforma: null,
         duracionDias: 30
     });
 
-    await enviarMensaje(
-        chatId,
-        `👑 <b>JEFE, ENVÍAME EL CORREO QUE DESEAS ASIGNAR Y EL USUARIO AL QUE QUIERES ENTREGÁRSELO.</b>\n\n` +
-        `<b>1. 📧 Correo de la cuenta</b> y <b>2. 👤 Usuario (@cliente)</b>\n` +
-        `<i>Ejemplo:</i> <code>ejemplo@gmail.com @cliente</code>`
+    return responder(
+        `📧 <b>ASIGNAR CORREO</b>\n\n` +
+        `Envíame el <b>correo</b> de la cuenta que deseas asignar\n` +
+        `<i>(ejemplo:</i> <code>ejemplo@gmail.com</code><i>)</i>:`,
+        tecladoCancelarFlujo()
     );
 }
 
@@ -1156,17 +1240,18 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId 
     const ciclo = calcularCicloDias(sesion.duracionDias || 30);
 
     const responderResultado = (htmlMsg) => {
+        const finalMsg = htmlMsg + pieFinConversacion();
         if (editarMsgId) {
-            return editarMensaje(chatId, editarMsgId, htmlMsg);
+            return editarMensaje(chatId, editarMsgId, finalMsg, tecladoVolverMenu());
         }
-        return enviarMensaje(chatId, htmlMsg);
+        return enviarMensaje(chatId, finalMsg, tecladoVolverMenu());
     };
 
     const userDestino = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND activo = 1`, [usuarioObjetivo]);
     if (!userDestino) {
         return responderResultado(
             `⚠️ El usuario <b>@${usuarioObjetivo}</b> no existe o está inactivo.\n` +
-            `Créalo primero con <code>/crear_cliente @${usuarioObjetivo}</code> y vuelve a confirmar.`
+            `Créalo primero desde el botón <b>➕ Crear cliente</b> y vuelve a asignar.`
         );
     }
 
@@ -1208,13 +1293,11 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId 
 
         return responderResultado(
             `✅ <b>ASIGNACIÓN COMPLETADA (${plat.badge})</b>\n` +
-            `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
+            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
             `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
             `- Cantidad asignada: <b>${asignadosLista.length} correo(s)</b>\n` +
-            `- Fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
-            `- Duración: <b>${ciclo.dias} días</b>\n` +
-            `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>\n` +
-            `- Bloqueados (no autorizados): <b>${bloqueados}</b>` +
+            `- Compra: <b>${ciclo.compraDMY}</b> | Vence: <b>${ciclo.vencimientoDMY}</b>\n` +
+            `- Bloqueados: <b>${bloqueados}</b>` +
             bloqueCuentas
         );
     }
@@ -1237,12 +1320,10 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId 
 
     return responderResultado(
         `✅ <b>ASIGNACIÓN COMPLETADA (${plat.badge})</b>\n` +
-        `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
+        `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
         `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
         `- Cantidad asignada: <b>${emails.length} correo(s)</b>\n` +
-        `- Fecha de compra: <b>${ciclo.compraDMY}</b>\n` +
-        `- Duración: <b>${ciclo.dias} días</b>\n` +
-        `- Fecha de vencimiento: <b>${ciclo.vencimientoDMY}</b>\n\n` +
+        `- Compra: <b>${ciclo.compraDMY}</b> | Vence: <b>${ciclo.vencimientoDMY}</b>\n\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         construirBloqueCuentasAsignadas(emails, plataformaKey)
     );
@@ -1275,12 +1356,10 @@ async function verificarVencimientosYAlertas() {
             if (dias === 2 && reg.alerta_2dias_enviada === 0) {
                 const msgAlerta =
                     `⚠️ <b>CUENTA PRÓXIMA A VENCER (${plat.badge})</b>\n` +
-                    `- Administrador / Usuario: <b>@${reg.asignado_a}</b>\n` +
-                    `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
+                    `- Usuario: <b>@${reg.asignado_a}</b>\n` +
                     `- Correo: <code>${reg.email}</code>\n` +
                     `- Faltan: <b>2 días</b> (Vence: ${isoADMY(reg.fecha_vencimiento)})\n` +
-                    `- Estado: <b>Pendiente de renovación.</b>\n\n` +
-                    `Para renovar usa:\n<code>/renovar @${reg.asignado_a} ${reg.email}</code>`;
+                    `- Estado: <b>Pendiente de renovación.</b>`;
 
                 await notificarATodosLosDuenos(msgAlerta);
                 await dbRun(`UPDATE correos_asignados SET alerta_2dias_enviada = 1 WHERE id = ?`, [reg.id]);
@@ -1289,8 +1368,7 @@ async function verificarVencimientosYAlertas() {
             if (dias < 0 && reg.alerta_vencido_enviada === 0) {
                 const msgVencido =
                     `🚨 <b>CUENTA VENCIDA SIN RENOVAR (${plat.badge})</b>\n` +
-                    `- Administrador / Usuario: <b>@${reg.asignado_a}</b>\n` +
-                    `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
+                    `- Usuario: <b>@${reg.asignado_a}</b>\n` +
                     `- Correo: <code>${reg.email}</code>\n` +
                     `- Venció el: <b>${isoADMY(reg.fecha_vencimiento)}</b>\n` +
                     `- Estado: <b>Bloqueada automáticamente hasta renovación.</b>`;
@@ -1327,13 +1405,14 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
         return editarMensaje(
             chatId,
             messageId,
-            '⛔ <b>Permiso denegado:</b> No tienes autorización para usar esta opción.'
+            '⛔ <b>Permiso denegado:</b> No tienes autorización para usar esta opción.' + pieFinConversacion(),
+            tecladoVolverMenu()
         );
     }
 
     const accesoCorreo = await validarAccesoACorreo(usuario, email, platKey);
     if (!accesoCorreo.permitido) {
-        return editarMensaje(chatId, messageId, accesoCorreo.motivo);
+        return editarMensaje(chatId, messageId, accesoCorreo.motivo + pieFinConversacion(), tecladoVolverMenu());
     }
 
     const emailLimpio = email.trim().toLowerCase();
@@ -1364,15 +1443,108 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
             `📌 Opción: <b>${etiqueta}</b>\n\n`;
         if (res.code) salida += `🔑 Código: <code>${res.code}</code>\n`;
         if (res.link) salida += `🔗 Enlace: ${res.link}\n`;
+        salida += pieFinConversacion();
         await editarMensaje(chatId, messageId, salida, botonReintentar(opcionKey, email, platKey));
     } else {
         await editarMensaje(
             chatId,
             messageId,
-            `⚠️ <b>Sin resultado (${plat.badge})</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>\n\n${res.error}`,
+            `⚠️ <b>Sin resultado (${plat.badge})</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>\n\n${res.error}${pieFinConversacion()}`,
             botonReintentar(opcionKey, email, platKey)
         );
     }
+}
+
+// =========================================================================
+// 📊 ACCIONES DIRECTAS DE LISTADO (USADAS POR BOTONES Y COMANDOS)
+// =========================================================================
+async function accionVerCuentas(chatId, usuario, filtroUser = '') {
+    const limpio = normalizarUsername(filtroUser);
+    const rows = limpio
+        ? await dbAll(`SELECT * FROM correos_asignados WHERE LOWER(asignado_a) = ? ORDER BY plataforma ASC, fecha_vencimiento ASC`, [limpio])
+        : await dbAll(`SELECT * FROM correos_asignados ORDER BY plataforma ASC, fecha_vencimiento ASC`);
+
+    if (!rows.length) {
+        return enviarMensaje(
+            chatId,
+            (limpio ? `📭 @${limpio} no tiene correos asignados.` : '📭 No hay correos asignados aún.') + pieFinConversacion(),
+            tecladoVolverMenu()
+        );
+    }
+
+    const netflixRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'NETFLIX');
+    const disneyRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'DISNEY');
+
+    const formatearFila = r => {
+        const dias = calcularDiasRestantes(r.fecha_vencimiento);
+        const estadoTxt = dias < 0 ? '🔴 VENCIDA' : dias <= 2 ? `⚠️ Vence en ${dias}d` : `🟢 ${dias}d`;
+        return `• <code>${r.email}</code> → <b>@${r.asignado_a}</b> | <b>${isoADMY(r.fecha_vencimiento)}</b> (${estadoTxt})`;
+    };
+
+    const lineas = [];
+    lineas.push(`<b>🔴 NETFLIX (${netflixRows.length}):</b>`);
+    if (netflixRows.length) lineas.push(...netflixRows.map(formatearFila));
+    else lineas.push('<i>Sin cuentas registradas.</i>');
+
+    lineas.push(`\n<b>🔵 DISNEY+ (${disneyRows.length}):</b>`);
+    if (disneyRows.length) lineas.push(...disneyRows.map(formatearFila));
+    else lineas.push('<i>Sin cuentas registradas.</i>');
+
+    const titulo = limpio
+        ? `📋 <b>CUENTAS DE @${limpio} (${rows.length}):</b>`
+        : `📋 <b>TODAS LAS CUENTAS ASIGNADAS (${rows.length}):</b>`;
+
+    return enviarMensajeLargo(chatId, titulo, lineas, pieFinConversacion().trim(), tecladoVolverMenu());
+}
+
+async function accionVerUsuarios(chatId) {
+    const rows = await dbAll(`SELECT username, rol, creado_por, activo FROM usuarios ORDER BY id ASC`);
+    const lineas = rows.map(r =>
+        `• <b>@${r.username}</b> | Rol: <code>${r.rol}</code> | Por: @${r.creado_por || 'SYSTEM'} | ${r.activo ? '✅' : '🚫'}`
+    );
+    return enviarMensajeLargo(chatId, `👥 <b>Usuarios del sistema (${rows.length}):</b>`, lineas, pieFinConversacion().trim(), tecladoVolverMenu());
+}
+
+async function accionVerMisClientes(chatId, usuario) {
+    const rows = await dbAll(
+        `SELECT username, activo FROM usuarios WHERE LOWER(creado_por) = ? AND rol = 'CLIENT'`,
+        [usuario.username]
+    );
+    if (!rows.length) {
+        return enviarMensaje(chatId, '📭 Aún no has creado clientes.' + pieFinConversacion(), tecladoVolverMenu());
+    }
+    const lineas = rows.map(r => `• <b>@${r.username}</b> (${r.activo ? 'Activo' : 'Inactivo'})`);
+    return enviarMensajeLargo(chatId, `👥 <b>Tus clientes creados (${rows.length}):</b>`, lineas, pieFinConversacion().trim(), tecladoVolverMenu());
+}
+
+async function accionVerMisCorreos(chatId, usuario) {
+    const rows = await dbAll(
+        `SELECT * FROM correos_asignados WHERE LOWER(asignado_a) = ? ORDER BY plataforma ASC, fecha_vencimiento ASC`,
+        [usuario.username]
+    );
+    if (!rows.length) {
+        return enviarMensaje(chatId, '📭 No tienes correos asignados actualmente.' + pieFinConversacion(), tecladoVolverMenu());
+    }
+
+    const netflixRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'NETFLIX');
+    const disneyRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'DISNEY');
+
+    const fmt = r => {
+        const dias = calcularDiasRestantes(r.fecha_vencimiento);
+        const estado = dias < 0 ? '🔴 Vencido' : `🟢 ${dias} días restantes`;
+        return `• <code>${r.email}</code> | Vence: <b>${isoADMY(r.fecha_vencimiento)}</b> (${estado})`;
+    };
+
+    const lineas = [];
+    lineas.push(`<b>🔴 NETFLIX (${netflixRows.length}):</b>`);
+    if (netflixRows.length) lineas.push(...netflixRows.map(fmt));
+    else lineas.push('<i>Sin correos de Netflix.</i>');
+
+    lineas.push(`\n<b>🔵 DISNEY+ (${disneyRows.length}):</b>`);
+    if (disneyRows.length) lineas.push(...disneyRows.map(fmt));
+    else lineas.push('<i>Sin correos de Disney+.</i>');
+
+    return enviarMensajeLargo(chatId, `📬 <b>Tus correos autorizados (${rows.length}):</b>`, lineas, pieFinConversacion().trim(), tecladoVolverMenu());
 }
 
 // =========================================================================
@@ -1386,7 +1558,7 @@ async function manejarMensaje(msg) {
     const username = normalizarUsername(fromUser.username);
     const texto = msg.text.trim();
     const primerEspacio = texto.indexOf(' ');
-    const cmd = (primerEspacio === -1 ? texto : texto.slice(0, primerEspacio)).toLowerCase();
+    const cmd = (primerEspacio === -1 ? texto : texto.slice(0, primerEspacio)).toLowerCase().split('@')[0];
     const restoTexto = primerEspacio === -1 ? '' : texto.slice(primerEspacio + 1).trim();
     const partes = texto.split(/\s+/);
 
@@ -1399,158 +1571,361 @@ async function manejarMensaje(msg) {
     }
 
     const sesKey = claveSesion(chatId, fromUser.id);
-    const sesionActiva = sesionesAsignar.get(sesKey);
 
-    if (sesionActiva && !cmd.startsWith('/')) {
-        if (sesionActiva.paso === 'ESPERANDO_CORREO_Y_USUARIO') {
-            const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(texto);
-            if (emails.length) sesionActiva.emails = emails;
-            if (usuarioObjetivo) sesionActiva.usuarioObjetivo = usuarioObjetivo;
-
-            if (!sesionActiva.emails.length) {
-                return enviarMensaje(chatId, '📧 Por favor envíame el <b>correo de la cuenta</b> (ej. <code>ejemplo@gmail.com</code>).');
-            }
-            if (!sesionActiva.usuarioObjetivo) {
-                return enviarMensaje(chatId, '👤 Ahora envíame el <b>@usuario</b> al que se le asignará (ej. <code>@cliente</code>).');
-            }
-
-            sesionActiva.paso = 'ESPERANDO_PLATAFORMA';
-            sesionesAsignar.set(sesKey, sesionActiva);
-            return enviarMensaje(
-                chatId,
-                `✅ Correo: <code>${sesionActiva.emails.join(', ')}</code>\n` +
-                `✅ Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n\n` +
-                `<b>3. Selecciona la plataforma:</b>`,
-                construirTecladoPlataformasAsignar()
-            );
-        }
-
-        if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
-            const { usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(texto);
-            if (!usuarioObjetivo) {
-                return enviarMensaje(chatId, '👤 Envíame un <b>@usuario</b> válido (ej. <code>@cliente</code>).');
-            }
-            sesionActiva.usuarioObjetivo = usuarioObjetivo;
-            sesionActiva.paso = 'ESPERANDO_PLATAFORMA';
-            sesionesAsignar.set(sesKey, sesionActiva);
-            return enviarMensaje(
-                chatId,
-                `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n<b>3. Selecciona la plataforma:</b>`,
-                construirTecladoPlataformasAsignar()
-            );
-        }
-
-        if (sesionActiva.paso === 'ESPERANDO_DURACION') {
-            const matchDias = texto.match(/\d{1,3}/);
-            const dias = matchDias ? parseInt(matchDias[0], 10) : NaN;
-            if (!dias || dias < 1 || dias > 365) {
-                return enviarMensaje(chatId, '📅 Ingresa una duración válida en días entre <b>1</b> y <b>365</b> (ejemplo: <code>30</code>).');
-            }
-            sesionActiva.duracionDias = dias;
-            sesionActiva.paso = 'ESPERANDO_CONFIRMACION';
-            sesionesAsignar.set(sesKey, sesionActiva);
-            return mostrarResumenConfirmacion(chatId, sesionActiva);
-        }
-    }
-
+    // Si envía /start, /panel o /ayuda, limpia cualquier flujo pendiente y muestra el menú de botones
     if (cmd === '/start' || cmd === '/ayuda' || cmd === '/panel') {
-        if (usuario.rol === 'OWNER') {
-            return enviarMensaje(
-                chatId,
-                `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
-                `Bienvenido, <b>@${usuario.username}</b>\n` +
-                `📺 Plataformas activas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
-                `<b>1. Gestión de Administradores y Usuarios:</b>\n` +
-                `• <code>/crear_subadmin @usuario</code> — Crea segundo administrador\n` +
-                `• <code>/crear_cliente @usuario</code> — Crea cliente directo\n` +
-                `• <code>/eliminar_usuario @usuario</code> — Desactiva usuario\n` +
-                `• <code>/usuarios</code> — Lista todos los usuarios y roles\n\n` +
-                `<b>2. Control de Cuentas 🔴 Netflix y 🔵 Disney+:</b>\n` +
-                `• <code>/asignar</code> — Asignación interactiva paso a paso\n` +
-                `• <code>/renovar @usuario correo@gmail.com</code> — Renueva ciclo\n` +
-                `• <code>/quitar @usuario correo@gmail.com</code> — Retira acceso\n` +
-                `• <code>/cuentas</code> o <code>/cuentas @usuario</code> — Ver cuentas por plataforma`
-            );
-        }
-
-        if (usuario.rol === 'SUBADMIN') {
-            return enviarMensaje(
-                chatId,
-                `🛡️ <b>PANEL SEGUNDO ADMINISTRADOR – OASIS PROSTORE</b>\n` +
-                `Usuario: <b>@${usuario.username}</b>\n` +
-                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
-                `<b>Tus funciones permitidas:</b>\n` +
-                `• <code>/crear_cliente @usuario</code> — Crear tu propio cliente\n` +
-                `• <code>/mis_clientes</code> — Ver tus clientes creados\n` +
-                `• <code>/eliminar_cliente @usuario</code> — Desactivar uno de tus clientes\n` +
-                `• <code>/asignar</code> — Asignar cuentas 🔴 Netflix o 🔵 Disney+ a tus clientes\n` +
-                `• <code>/quitar @tu_cliente correo@gmail.com</code> — Quitar correo de tu cliente\n` +
-                `• <code>/mis_correos</code> — Ver tus correos activos por plataforma`
-            );
-        }
-
-        return enviarMensaje(
-            chatId,
-            `👤 <b>OASIS PROSTORE – CLIENTE</b>\n` +
-            `Usuario: <b>@${usuario.username}</b>\n` +
-            `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
-            `• Envía el <b>correo autorizado</b> para consultar tu código.\n` +
-            `• Usa <code>/mis_correos</code> para ver tus cuentas separadas por plataforma.`
-        );
+        sesionesChat.delete(sesKey);
+        const menu = construirMenuPrincipal(usuario);
+        return enviarMensaje(chatId, menu.texto, menu.teclado);
     }
 
-    if (cmd === '/crear_subadmin') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede crear segundos administradores.');
-        }
-        const objetivo = normalizarUsername(partes[1]);
-        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/crear_subadmin @usuario</code>');
-        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ Ese usuario ya es Dueño.');
+    // =====================================================================
+    // 🔄 PROCESAR RESPUESTAS DE FLUJOS INTERACTIVOS ACTIVOS
+    // =====================================================================
+    const sesionActiva = sesionesChat.get(sesKey);
+    if (sesionActiva && !cmd.startsWith('/')) {
+        // 1. Crear cliente
+        if (sesionActiva.tipo === 'CREAR_CLIENTE') {
+            const objetivo = normalizarUsername(texto);
+            if (!objetivo || !/^[a-z0-9_]{3,32}$/.test(objetivo)) {
+                return enviarMensaje(chatId, '⚠️ Envíame un <b>@usuario</b> válido (ej. <code>@nicolita2112</code>):', tecladoCancelarFlujo());
+            }
+            if (esDuenoPorNombre(objetivo)) {
+                sesionesChat.delete(sesKey);
+                return enviarMensaje(chatId, '⚠️ No puedes modificar un usuario Dueño.' + pieFinConversacion(), tecladoVolverMenu());
+            }
+            const existente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ?`, [objetivo]);
+            if (existente && existente.rol === 'SUBADMIN') {
+                sesionesChat.delete(sesKey);
+                return enviarMensaje(chatId, '⚠️ Ese usuario ya es Segundo Administrador.' + pieFinConversacion(), tecladoVolverMenu());
+            }
+            if (existente && usuario.rol === 'SUBADMIN' && existente.creado_por !== usuario.username && existente.activo === 1) {
+                sesionesChat.delete(sesKey);
+                return enviarMensaje(chatId, '⛔ Ese cliente pertenece a otro administrador.' + pieFinConversacion(), tecladoVolverMenu());
+            }
 
+            await dbRun(
+                `INSERT INTO usuarios (username, rol, creado_por, activo)
+                 VALUES (?, 'CLIENT', ?, 1)
+                 ON CONFLICT(username) DO UPDATE SET rol = 'CLIENT', creado_por = ?, activo = 1`,
+                [objetivo, usuario.username, usuario.username]
+            );
+            sesionesChat.delete(sesKey);
+            return enviarMensaje(
+                chatId,
+                `✅ <b>Cliente @${objetivo} creado correctamente, Jefe.</b>` + pieFinConversacion(),
+                tecladoVolverMenu()
+            );
+        }
+
+        // 2. Crear subadmin
+        if (sesionActiva.tipo === 'CREAR_SUBADMIN') {
+            const objetivo = normalizarUsername(texto);
+            if (!objetivo || !/^[a-z0-9_]{3,32}$/.test(objetivo)) {
+                return enviarMensaje(chatId, '⚠️ Envíame un <b>@usuario</b> válido:', tecladoCancelarFlujo());
+            }
+            if (esDuenoPorNombre(objetivo)) {
+                sesionesChat.delete(sesKey);
+                return enviarMensaje(chatId, '⚠️ Ese usuario ya es Dueño.' + pieFinConversacion(), tecladoVolverMenu());
+            }
+            await dbRun(
+                `INSERT INTO usuarios (username, rol, creado_por, activo)
+                 VALUES (?, 'SUBADMIN', ?, 1)
+                 ON CONFLICT(username) DO UPDATE SET rol = 'SUBADMIN', creado_por = ?, activo = 1`,
+                [objetivo, usuario.username, usuario.username]
+            );
+            sesionesChat.delete(sesKey);
+            return enviarMensaje(
+                chatId,
+                `✅ <b>Segundo administrador @${objetivo} creado correctamente, Jefe.</b>` + pieFinConversacion(),
+                tecladoVolverMenu()
+            );
+        }
+
+        // 3. Desactivar usuario o cliente
+        if (sesionActiva.tipo === 'ELIMINAR_USUARIO' || sesionActiva.tipo === 'ELIMINAR_CLIENTE') {
+            const objetivo = normalizarUsername(texto);
+            if (!objetivo || esDuenoPorNombre(objetivo)) {
+                sesionesChat.delete(sesKey);
+                return enviarMensaje(chatId, '⚠️ Usuario inválido o protegido.' + pieFinConversacion(), tecladoVolverMenu());
+            }
+            if (sesionActiva.tipo === 'ELIMINAR_CLIENTE') {
+                const cliente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT'`, [objetivo]);
+                if (!cliente) {
+                    sesionesChat.delete(sesKey);
+                    return enviarMensaje(chatId, '⚠️ Cliente no encontrado.' + pieFinConversacion(), tecladoVolverMenu());
+                }
+                if (usuario.rol === 'SUBADMIN' && cliente.creado_por !== usuario.username) {
+                    sesionesChat.delete(sesKey);
+                    return enviarMensaje(chatId, '⛔ Solo puedes eliminar los clientes que tú creaste.' + pieFinConversacion(), tecladoVolverMenu());
+                }
+            }
+            await dbRun(`UPDATE usuarios SET activo = 0 WHERE LOWER(username) = ?`, [objetivo]);
+            sesionesChat.delete(sesKey);
+            return enviarMensaje(
+                chatId,
+                `🚫 <b>Usuario @${objetivo} desactivado correctamente.</b>` + pieFinConversacion(),
+                tecladoVolverMenu()
+            );
+        }
+
+        // 4. Flujo de asignar correo paso a paso
+        if (sesionActiva.tipo === 'ASIGNAR') {
+            if (sesionActiva.paso === 'ESPERANDO_CORREO') {
+                const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(texto);
+                if (!emails.length) {
+                    return enviarMensaje(chatId, '📧 Envíame un <b>correo válido</b> (ej. <code>ejemplo@gmail.com</code>):', tecladoCancelarFlujo());
+                }
+                sesionActiva.emails = emails;
+                if (usuarioObjetivo) {
+                    sesionActiva.usuarioObjetivo = usuarioObjetivo;
+                    sesionActiva.paso = 'ESPERANDO_PLATAFORMA';
+                    sesionesChat.set(sesKey, sesionActiva);
+                    return enviarMensaje(
+                        chatId,
+                        `✅ Correo: <code>${emails.join(', ')}</code>\n` +
+                        `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n` +
+                        `<b>Selecciona la plataforma:</b>`,
+                        construirTecladoPlataformasAsignar()
+                    );
+                }
+
+                sesionActiva.paso = 'ESPERANDO_USUARIO';
+                sesionesChat.set(sesKey, sesionActiva);
+                return enviarMensaje(
+                    chatId,
+                    `✅ Correo: <code>${emails.join(', ')}</code>\n\n` +
+                    `👤 Ahora envíame el <b>@usuario</b> al que se le asignará (ej. <code>@cliente</code>):`,
+                    tecladoCancelarFlujo()
+                );
+            }
+
+            if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
+                const { usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(texto);
+                if (!usuarioObjetivo) {
+                    return enviarMensaje(chatId, '👤 Envíame un <b>@usuario</b> válido (ej. <code>@cliente</code>):', tecladoCancelarFlujo());
+                }
+                sesionActiva.usuarioObjetivo = usuarioObjetivo;
+                sesionActiva.paso = 'ESPERANDO_PLATAFORMA';
+                sesionesChat.set(sesKey, sesionActiva);
+                return enviarMensaje(
+                    chatId,
+                    `✅ Correo: <code>${sesionActiva.emails.join(', ')}</code>\n` +
+                    `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n` +
+                    `<b>Selecciona la plataforma:</b>`,
+                    construirTecladoPlataformasAsignar()
+                );
+            }
+
+            if (sesionActiva.paso === 'ESPERANDO_DURACION') {
+                const matchDias = texto.match(/\d{1,3}/);
+                const dias = matchDias ? parseInt(matchDias[0], 10) : NaN;
+                if (!dias || dias < 1 || dias > 365) {
+                    return enviarMensaje(chatId, '📅 Ingresa una duración válida entre <b>1</b> y <b>365</b> días (ej. <code>30</code>):', tecladoCancelarFlujo());
+                }
+                sesionActiva.duracionDias = dias;
+                sesionActiva.paso = 'ESPERANDO_CONFIRMACION';
+                sesionesChat.set(sesKey, sesionActiva);
+                return mostrarResumenConfirmacion(chatId, sesionActiva);
+            }
+        }
+
+        // 5. Flujo de renovar cuenta paso a paso
+        if (sesionActiva.tipo === 'RENOVAR') {
+            if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
+                const { usuarioObjetivo, emails } = extraerEmailsYUsuarioObjetivo(texto);
+                if (!usuarioObjetivo) {
+                    return enviarMensaje(chatId, '👤 Envíame el <b>@usuario</b> dueño de la cuenta:', tecladoCancelarFlujo());
+                }
+                sesionActiva.usuarioObjetivo = usuarioObjetivo;
+                if (emails.length) {
+                    sesionActiva.emails = emails;
+                } else {
+                    sesionActiva.paso = 'ESPERANDO_CORREO';
+                    sesionesChat.set(sesKey, sesionActiva);
+                    return enviarMensaje(
+                        chatId,
+                        `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n📧 Ahora envíame el <b>correo</b> a renovar:`,
+                        tecladoCancelarFlujo()
+                    );
+                }
+            } else if (sesionActiva.paso === 'ESPERANDO_CORREO') {
+                const { emails } = extraerEmailsYUsuarioObjetivo(texto);
+                if (!emails.length) {
+                    return enviarMensaje(chatId, '📧 Envíame un <b>correo válido</b>:', tecladoCancelarFlujo());
+                }
+                sesionActiva.emails = emails;
+            }
+
+            let renovados = 0;
+            for (const email of sesionActiva.emails) {
+                const actual = await dbGet(
+                    `SELECT duracion_dias FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? ORDER BY id DESC LIMIT 1`,
+                    [email, sesionActiva.usuarioObjetivo]
+                );
+                const ciclo = calcularCicloDias(actual ? actual.duracion_dias : 30);
+                const resUpd = await dbRun(
+                    `UPDATE correos_asignados
+                     SET fecha_compra = ?, fecha_vencimiento = ?, estado = 'ACTIVO', alerta_2dias_enviada = 0, alerta_vencido_enviada = 0
+                     WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
+                    [ciclo.compraISO, ciclo.vencimientoISO, email, sesionActiva.usuarioObjetivo]
+                );
+                if (resUpd.changes > 0) renovados++;
+            }
+
+            sesionesChat.delete(sesKey);
+            const cicloRef = calcularCicloDias(30);
+            return enviarMensaje(
+                chatId,
+                `🔄 <b>RENOVACIÓN COMPLETADA</b>\n` +
+                `- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n` +
+                `- Renovados: <b>${renovados}</b>\n` +
+                `- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
+                pieFinConversacion(),
+                tecladoVolverMenu()
+            );
+        }
+
+        // 6. Flujo de quitar correo paso a paso
+        if (sesionActiva.tipo === 'QUITAR') {
+            if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
+                const { usuarioObjetivo, emails } = extraerEmailsYUsuarioObjetivo(texto);
+                if (!usuarioObjetivo) {
+                    return enviarMensaje(chatId, '👤 Envíame el <b>@usuario</b> al que le quitarás el correo:', tecladoCancelarFlujo());
+                }
+                if (usuario.rol === 'SUBADMIN') {
+                    const cliente = await dbGet(
+                        `SELECT id FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT' AND LOWER(creado_por) = ?`,
+                        [usuarioObjetivo, usuario.username]
+                    );
+                    if (!cliente) {
+                        sesionesChat.delete(sesKey);
+                        return enviarMensaje(chatId, '⛔ Solo puedes quitar correos a clientes creados por ti.' + pieFinConversacion(), tecladoVolverMenu());
+                    }
+                }
+                sesionActiva.usuarioObjetivo = usuarioObjetivo;
+                if (emails.length) {
+                    sesionActiva.emails = emails;
+                } else {
+                    sesionActiva.paso = 'ESPERANDO_CORREO';
+                    sesionesChat.set(sesKey, sesionActiva);
+                    return enviarMensaje(
+                        chatId,
+                        `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n📧 Ahora envíame el <b>correo</b> que deseas quitar:`,
+                        tecladoCancelarFlujo()
+                    );
+                }
+            } else if (sesionActiva.paso === 'ESPERANDO_CORREO') {
+                const { emails } = extraerEmailsYUsuarioObjetivo(texto);
+                if (!emails.length) {
+                    return enviarMensaje(chatId, '📧 Envíame un <b>correo válido</b>:', tecladoCancelarFlujo());
+                }
+                sesionActiva.emails = emails;
+            }
+
+            let eliminados = 0;
+            for (const email of sesionActiva.emails) {
+                const delRes = await dbRun(
+                    `DELETE FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
+                    [email, sesionActiva.usuarioObjetivo]
+                );
+                if (delRes.changes > 0) eliminados++;
+            }
+
+            sesionesChat.delete(sesKey);
+            return enviarMensaje(
+                chatId,
+                `🗑️ <b>CORREOS RETIRADOS</b>\n` +
+                `- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n` +
+                `- Eliminados: <b>${eliminados}</b>` +
+                pieFinConversacion(),
+                tecladoVolverMenu()
+            );
+        }
+    }
+
+    // =====================================================================
+    // ⌨️ COMANDOS DE BARRA LATERAL (TAMBIÉN FUNCIONAN SIN ESCRIBIR PARÁMETROS)
+    // =====================================================================
+    if (cmd === '/crear_subadmin') {
+        if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede crear subadmins.');
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo) {
+            sesionesChat.set(sesKey, { tipo: 'CREAR_SUBADMIN' });
+            return enviarMensaje(chatId, '🛡️ Envíame el <b>@usuario</b> del nuevo segundo administrador:', tecladoCancelarFlujo());
+        }
+        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ Ese usuario ya es Dueño.');
         await dbRun(
             `INSERT INTO usuarios (username, rol, creado_por, activo)
              VALUES (?, 'SUBADMIN', ?, 1)
              ON CONFLICT(username) DO UPDATE SET rol = 'SUBADMIN', creado_por = ?, activo = 1`,
             [objetivo, usuario.username, usuario.username]
         );
-        return enviarMensaje(chatId, `✅ Segundo administrador <b>@${objetivo}</b> creado correctamente.`);
+        return enviarMensaje(chatId, `✅ Segundo administrador <b>@${objetivo}</b> creado correctamente, Jefe.` + pieFinConversacion(), tecladoVolverMenu());
+    }
+
+    if (cmd === '/crear_cliente') {
+        if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+            return enviarMensaje(chatId, '⛔ No tienes permiso para crear clientes.');
+        }
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo) {
+            sesionesChat.set(sesKey, { tipo: 'CREAR_CLIENTE' });
+            return enviarMensaje(chatId, '👤 Envíame el <b>@usuario</b> del cliente que deseas crear:', tecladoCancelarFlujo());
+        }
+        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ No puedes modificar un usuario Dueño.');
+        await dbRun(
+            `INSERT INTO usuarios (username, rol, creado_por, activo)
+             VALUES (?, 'CLIENT', ?, 1)
+             ON CONFLICT(username) DO UPDATE SET rol = 'CLIENT', creado_por = ?, activo = 1`,
+            [objetivo, usuario.username, usuario.username]
+        );
+        return enviarMensaje(chatId, `✅ Cliente <b>@${objetivo}</b> creado correctamente, Jefe.` + pieFinConversacion(), tecladoVolverMenu());
     }
 
     if (cmd === '/eliminar_usuario') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede eliminar usuarios generales.');
-        }
+        if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede desactivar usuarios.');
         const objetivo = normalizarUsername(partes[1]);
-        if (!objetivo || esDuenoPorNombre(objetivo)) {
-            return enviarMensaje(chatId, '⚠️ No puedes eliminar a un Dueño.');
+        if (!objetivo) {
+            sesionesChat.set(sesKey, { tipo: 'ELIMINAR_USUARIO' });
+            return enviarMensaje(chatId, '🚫 Envíame el <b>@usuario</b> que deseas desactivar:', tecladoCancelarFlujo());
         }
+        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ No puedes eliminar a un Dueño.');
         await dbRun(`UPDATE usuarios SET activo = 0 WHERE LOWER(username) = ?`, [objetivo]);
-        return enviarMensaje(chatId, `🚫 Usuario <b>@${objetivo}</b> desactivado.`);
+        return enviarMensaje(chatId, `🚫 Usuario <b>@${objetivo}</b> desactivado.` + pieFinConversacion(), tecladoVolverMenu());
     }
 
-    if (cmd === '/usuarios') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todos los usuarios.');
+    if (cmd === '/eliminar_cliente') {
+        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ No tienes permiso.');
+        const objetivo = normalizarUsername(partes[1]);
+        if (!objetivo) {
+            sesionesChat.set(sesKey, { tipo: 'ELIMINAR_CLIENTE' });
+            return enviarMensaje(chatId, '🚫 Envíame el <b>@usuario</b> de tu cliente a desactivar:', tecladoCancelarFlujo());
         }
-        const rows = await dbAll(`SELECT username, rol, creado_por, activo FROM usuarios ORDER BY id ASC`);
-        const lineas = rows.map(r =>
-            `• <b>@${r.username}</b> | Rol: <code>${r.rol}</code> | Creado por: @${r.creado_por || 'SYSTEM'} | ${r.activo ? '✅' : '🚫'}`
-        );
-        return enviarMensajeLargo(chatId, `👥 <b>Usuarios del sistema (${rows.length}):</b>`, lineas);
+        const cliente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT'`, [objetivo]);
+        if (!cliente) return enviarMensaje(chatId, '⚠️ Cliente no encontrado.');
+        if (usuario.rol === 'SUBADMIN' && cliente.creado_por !== usuario.username) {
+            return enviarMensaje(chatId, '⛔ Solo puedes eliminar los clientes que tú creaste.');
+        }
+        await dbRun(`UPDATE usuarios SET activo = 0 WHERE id = ?`, [cliente.id]);
+        return enviarMensaje(chatId, `🚫 Cliente <b>@${objetivo}</b> desactivado.` + pieFinConversacion(), tecladoVolverMenu());
+    }
+
+    if (cmd === '/asignar') {
+        if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+            return enviarMensaje(chatId, '⛔ No tienes permiso para asignar correos.');
+        }
+        return iniciarFlujoAsignar(chatId, fromUser, usuario, restoTexto);
     }
 
     if (cmd === '/renovar') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede renovar cuentas.');
-        }
+        if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede renovar cuentas.');
         const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(restoTexto);
         if (!emails.length || !usuarioObjetivo) {
-            return enviarMensaje(chatId, 'Uso: <code>/renovar @usuario correo1@gmail.com correo2@gmail.com ...</code>');
+            sesionesChat.set(sesKey, { tipo: 'RENOVAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
+            return enviarMensaje(chatId, '🔄 Envíame el <b>@usuario</b> al que le renovarás la cuenta:', tecladoCancelarFlujo());
         }
-
         let renovados = 0;
-        let noEncontrados = 0;
-
         for (const email of emails) {
             const actual = await dbGet(
                 `SELECT duracion_dias FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? ORDER BY id DESC LIMIT 1`,
@@ -1564,20 +1939,13 @@ async function manejarMensaje(msg) {
                 [ciclo.compraISO, ciclo.vencimientoISO, email, usuarioObjetivo]
             );
             if (resUpd.changes > 0) renovados++;
-            else noEncontrados++;
         }
-
         const cicloRef = calcularCicloDias(30);
         return enviarMensaje(
             chatId,
-            `🔄 <b>RENOVACIÓN COMPLETADA</b>\n` +
-            `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
-            `- Correos renovados: <b>${renovados}</b>\n` +
-            `- No encontrados en ese usuario: <b>${noEncontrados}</b>\n` +
-            `- Nueva fecha de compra: <b>${cicloRef.compraDMY}</b>\n` +
-            `- Nueva fecha de vencimiento: <b>${cicloRef.vencimientoDMY}</b>\n\n` +
-            `━━━━━━━━━━━━━━━━━━━━\n` +
-            construirBloqueCuentasAsignadas(emails, 'NETFLIX')
+            `🔄 <b>RENOVACIÓN COMPLETADA</b>\n- Usuario: <b>@${usuarioObjetivo}</b>\n- Renovados: <b>${renovados}</b>\n- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
+            pieFinConversacion(),
+            tecladoVolverMenu()
         );
     }
 
@@ -1585,182 +1953,56 @@ async function manejarMensaje(msg) {
         if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
             return enviarMensaje(chatId, '⛔ No tienes permiso para quitar correos.');
         }
-
         const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(restoTexto);
         if (!emails.length || !usuarioObjetivo) {
-            return enviarMensaje(chatId, 'Uso: <code>/quitar @usuario correo1@gmail.com correo2@gmail.com ...</code>');
+            sesionesChat.set(sesKey, { tipo: 'QUITAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
+            return enviarMensaje(chatId, '🗑️ Envíame el <b>@usuario</b> al que le quitarás el correo:', tecladoCancelarFlujo());
         }
-
-        if (usuario.rol === 'SUBADMIN') {
-            const cliente = await dbGet(
-                `SELECT id FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT' AND LOWER(creado_por) = ?`,
-                [usuarioObjetivo, usuario.username]
-            );
-            if (!cliente) {
-                return enviarMensaje(chatId, '⛔ Solo puedes quitar correos a los clientes creados por ti.');
-            }
-        }
-
         let eliminados = 0;
-        let noTenidos = 0;
-
         for (const email of emails) {
             const delRes = await dbRun(
                 `DELETE FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
                 [email, usuarioObjetivo]
             );
             if (delRes.changes > 0) eliminados++;
-            else noTenidos++;
         }
-
         return enviarMensaje(
             chatId,
-            `🗑️ <b>CORREOS RETIRADOS</b>\n` +
-            `- Administrador / Usuario: <b>@${usuarioObjetivo}</b>\n` +
-            `- Total procesados: <b>${emails.length}</b>\n` +
-            `- Eliminados correctamente: <b>${eliminados}</b>\n` +
-            `- No estaban asignados: <b>${noTenidos}</b>`
+            `🗑️ <b>CORREOS RETIRADOS</b>\n- Usuario: <b>@${usuarioObjetivo}</b>\n- Eliminados: <b>${eliminados}</b>` +
+            pieFinConversacion(),
+            tecladoVolverMenu()
         );
+    }
+
+    if (cmd === '/usuarios') {
+        if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todos los usuarios.');
+        return accionVerUsuarios(chatId);
     }
 
     if (cmd === '/cuentas') {
-        if (usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todas las cuentas asignadas.');
-        }
-
-        const filtroUser = normalizarUsername(partes[1]);
-        const rows = filtroUser
-            ? await dbAll(`SELECT * FROM correos_asignados WHERE LOWER(asignado_a) = ? ORDER BY plataforma ASC, fecha_vencimiento ASC`, [filtroUser])
-            : await dbAll(`SELECT * FROM correos_asignados ORDER BY plataforma ASC, fecha_vencimiento ASC`);
-
-        if (!rows.length) {
-            return enviarMensaje(chatId, filtroUser ? `📭 @${filtroUser} no tiene correos asignados.` : '📭 No hay correos asignados aún.');
-        }
-
-        const netflixRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'NETFLIX');
-        const disneyRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'DISNEY');
-
-        const formatearFila = r => {
-            const dias = calcularDiasRestantes(r.fecha_vencimiento);
-            const estadoTxt = dias < 0 ? '🔴 VENCIDA' : dias <= 2 ? `⚠️ Vence en ${dias}d` : `🟢 ${dias}d`;
-            return `• <code>${r.email}</code> → <b>@${r.asignado_a}</b> | ${isoADMY(r.fecha_compra)} → <b>${isoADMY(r.fecha_vencimiento)}</b> (${estadoTxt})`;
-        };
-
-        const lineas = [];
-        lineas.push(`<b>🔴 NETFLIX (${netflixRows.length}):</b>`);
-        if (netflixRows.length) lineas.push(...netflixRows.map(formatearFila));
-        else lineas.push('<i>Sin cuentas registradas.</i>');
-
-        lineas.push(`\n<b>🔵 DISNEY+ (${disneyRows.length}):</b>`);
-        if (disneyRows.length) lineas.push(...disneyRows.map(formatearFila));
-        else lineas.push('<i>Sin cuentas registradas.</i>');
-
-        const titulo = filtroUser
-            ? `📋 <b>CUENTAS DE @${filtroUser} (${rows.length}):</b>`
-            : `📋 <b>TODAS LAS CUENTAS ASIGNADAS (${rows.length}):</b>`;
-
-        return enviarMensajeLargo(chatId, titulo, lineas);
-    }
-
-    if (cmd === '/crear_cliente') {
-        if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
-            return enviarMensaje(chatId, '⛔ No tienes permiso para crear clientes.');
-        }
-        const objetivo = normalizarUsername(partes[1]);
-        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/crear_cliente @usuario</code>');
-        if (esDuenoPorNombre(objetivo)) return enviarMensaje(chatId, '⚠️ No puedes modificar un usuario Dueño.');
-
-        const existente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ?`, [objetivo]);
-        if (existente && existente.rol === 'SUBADMIN') {
-            return enviarMensaje(chatId, '⚠️ Ese usuario ya es Segundo Administrador.');
-        }
-        if (existente && usuario.rol === 'SUBADMIN' && existente.creado_por !== usuario.username && existente.activo === 1) {
-            return enviarMensaje(chatId, '⛔ Ese cliente pertenece a otro administrador.');
-        }
-
-        await dbRun(
-            `INSERT INTO usuarios (username, rol, creado_por, activo)
-             VALUES (?, 'CLIENT', ?, 1)
-             ON CONFLICT(username) DO UPDATE SET rol = 'CLIENT', creado_por = ?, activo = 1`,
-            [objetivo, usuario.username, usuario.username]
-        );
-        return enviarMensaje(chatId, `✅ Cliente <b>@${objetivo}</b> creado bajo tu administración.`);
+        if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todas las cuentas asignadas.');
+        return accionVerCuentas(chatId, usuario, partes[1] || '');
     }
 
     if (cmd === '/mis_clientes') {
-        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ No tienes permiso para esta consulta.');
-        }
-        const rows = await dbAll(
-            `SELECT username, activo FROM usuarios WHERE LOWER(creado_por) = ? AND rol = 'CLIENT'`,
-            [usuario.username]
-        );
-        if (!rows.length) return enviarMensaje(chatId, '📭 Aún no has creado clientes.');
-        const lineas = rows.map(r => `• <b>@${r.username}</b> (${r.activo ? 'Activo' : 'Inactivo'})`);
-        return enviarMensajeLargo(chatId, `👥 <b>Tus clientes creados (${rows.length}):</b>`, lineas);
-    }
-
-    if (cmd === '/eliminar_cliente') {
-        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') {
-            return enviarMensaje(chatId, '⛔ No tienes permiso.');
-        }
-        const objetivo = normalizarUsername(partes[1]);
-        if (!objetivo) return enviarMensaje(chatId, 'Uso: <code>/eliminar_cliente @usuario</code>');
-
-        const cliente = await dbGet(`SELECT * FROM usuarios WHERE LOWER(username) = ? AND rol = 'CLIENT'`, [objetivo]);
-        if (!cliente) return enviarMensaje(chatId, '⚠️ Cliente no encontrado.');
-        if (usuario.rol === 'SUBADMIN' && cliente.creado_por !== usuario.username) {
-            return enviarMensaje(chatId, '⛔ Solo puedes eliminar los clientes que tú mismo creaste.');
-        }
-
-        await dbRun(`UPDATE usuarios SET activo = 0 WHERE id = ?`, [cliente.id]);
-        return enviarMensaje(chatId, `🚫 Cliente <b>@${objetivo}</b> desactivado.`);
-    }
-
-    if (cmd === '/asignar') {
-        if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
-            return enviarMensaje(chatId, '⛔ No tienes permiso para asignar correos.');
-        }
-        return iniciarFlujoAsignar(chatId, fromUser, usuario, restoTexto);
+        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ No tienes permiso.');
+        return accionVerMisClientes(chatId, usuario);
     }
 
     if (cmd === '/mis_correos') {
-        const rows = await dbAll(
-            `SELECT * FROM correos_asignados WHERE LOWER(asignado_a) = ? ORDER BY plataforma ASC, fecha_vencimiento ASC`,
-            [usuario.username]
-        );
-        if (!rows.length) {
-            return enviarMensaje(chatId, '📭 No tienes correos asignados actualmente.');
-        }
-
-        const netflixRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'NETFLIX');
-        const disneyRows = rows.filter(r => normalizarPlataforma(r.plataforma) === 'DISNEY');
-
-        const fmt = r => {
-            const dias = calcularDiasRestantes(r.fecha_vencimiento);
-            const estado = dias < 0 ? '🔴 Vencido' : `🟢 ${dias} días restantes`;
-            return `• <code>${r.email}</code> | Vence: <b>${isoADMY(r.fecha_vencimiento)}</b> (${estado})`;
-        };
-
-        const lineas = [];
-        lineas.push(`<b>🔴 NETFLIX (${netflixRows.length}):</b>`);
-        if (netflixRows.length) lineas.push(...netflixRows.map(fmt));
-        else lineas.push('<i>Sin correos de Netflix.</i>');
-
-        lineas.push(`\n<b>🔵 DISNEY+ (${disneyRows.length}):</b>`);
-        if (disneyRows.length) lineas.push(...disneyRows.map(fmt));
-        else lineas.push('<i>Sin correos de Disney+.</i>');
-
-        return enviarMensajeLargo(chatId, `📧 <b>Tus correos autorizados (${rows.length}):</b>`, lineas);
+        return accionVerMisCorreos(chatId, usuario);
     }
 
+    // =====================================================================
+    // ✉️ SI ENVÍA UN CORREO DIRECTAMENTE, MUESTRA LOS BOTONES DE CONSULTA
+    // =====================================================================
     const matchEmail = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
     if (matchEmail) {
         const email = matchEmail[0].toLowerCase();
 
         const acceso = await validarAccesoACorreo(usuario, email);
         if (!acceso.permitido) {
-            return enviarMensaje(chatId, acceso.motivo);
+            return enviarMensaje(chatId, acceso.motivo + pieFinConversacion(), tecladoVolverMenu());
         }
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
@@ -1781,7 +2023,8 @@ async function manejarMensaje(msg) {
 
     return enviarMensaje(
         chatId,
-        '✉️ Envía el <b>correo autorizado</b> para consultar tu código, o usa <code>/panel</code> para ver tus comandos.'
+        '✉️ Envía un <b>correo autorizado</b> para consultar tu código o presiona /start para abrir todas las opciones.',
+        tecladoVolverMenu()
     );
 }
 
@@ -1803,26 +2046,154 @@ async function manejarCallback(cb) {
 
     const sesKey = claveSesion(chatId, fromUser.id);
 
-    if (cb.data === 'asig_cancel') {
-        sesionesAsignar.delete(sesKey);
-        await responderCallback(cb.id, 'Asignación cancelada.');
-        return editarMensaje(chatId, messageId, '❌ <b>Asignación cancelada.</b>');
+    // Cancelar cualquier flujo
+    if (cb.data === 'flujo_cancel' || cb.data === 'asig_cancel') {
+        sesionesChat.delete(sesKey);
+        await responderCallback(cb.id, 'Operación cancelada.');
+        return editarMensaje(
+            chatId,
+            messageId,
+            '❌ <b>Operación cancelada.</b>' + pieFinConversacion(),
+            tecladoVolverMenu()
+        );
     }
 
+    // Botones del menú principal
+    if (cb.data.startsWith('menu|')) {
+        const accion = cb.data.split('|')[1];
+        sesionesChat.delete(sesKey);
+
+        if (accion === 'inicio') {
+            await responderCallback(cb.id);
+            const menu = construirMenuPrincipal(usuario);
+            return editarMensaje(chatId, messageId, menu.texto, menu.teclado);
+        }
+
+        if (accion === 'crear_cliente') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+                return responderCallback(cb.id, 'Sin permiso.', true);
+            }
+            sesionesChat.set(sesKey, { tipo: 'CREAR_CLIENTE' });
+            await responderCallback(cb.id);
+            return editarMensaje(
+                chatId,
+                messageId,
+                '➕ <b>CREAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> del cliente que deseas crear\n<i>(ejemplo:</i> <code>@nicolita2112</code><i>)</i>:',
+                tecladoCancelarFlujo()
+            );
+        }
+
+        if (accion === 'crear_subadmin') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            sesionesChat.set(sesKey, { tipo: 'CREAR_SUBADMIN' });
+            await responderCallback(cb.id);
+            return editarMensaje(
+                chatId,
+                messageId,
+                '🛡️ <b>CREAR SEGUNDO ADMINISTRADOR</b>\n\nEnvíame el <b>@usuario</b> del subadmin:',
+                tecladoCancelarFlujo()
+            );
+        }
+
+        if (accion === 'eliminar_usuario') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            sesionesChat.set(sesKey, { tipo: 'ELIMINAR_USUARIO' });
+            await responderCallback(cb.id);
+            return editarMensaje(
+                chatId,
+                messageId,
+                '🚫 <b>DESACTIVAR USUARIO</b>\n\nEnvíame el <b>@usuario</b> que deseas desactivar:',
+                tecladoCancelarFlujo()
+            );
+        }
+
+        if (accion === 'eliminar_cliente') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+                return responderCallback(cb.id, 'Sin permiso.', true);
+            }
+            sesionesChat.set(sesKey, { tipo: 'ELIMINAR_CLIENTE' });
+            await responderCallback(cb.id);
+            return editarMensaje(
+                chatId,
+                messageId,
+                '🚫 <b>DESACTIVAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> de tu cliente:',
+                tecladoCancelarFlujo()
+            );
+        }
+
+        if (accion === 'asignar') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+                return responderCallback(cb.id, 'Sin permiso.', true);
+            }
+            await responderCallback(cb.id);
+            return iniciarFlujoAsignar(chatId, fromUser, usuario, '', messageId);
+        }
+
+        if (accion === 'renovar') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            sesionesChat.set(sesKey, { tipo: 'RENOVAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
+            await responderCallback(cb.id);
+            return editarMensaje(
+                chatId,
+                messageId,
+                '🔄 <b>RENOVAR CUENTA</b>\n\nEnvíame el <b>@usuario</b> dueño de la cuenta a renovar:',
+                tecladoCancelarFlujo()
+            );
+        }
+
+        if (accion === 'quitar') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
+                return responderCallback(cb.id, 'Sin permiso.', true);
+            }
+            sesionesChat.set(sesKey, { tipo: 'QUITAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
+            await responderCallback(cb.id);
+            return editarMensaje(
+                chatId,
+                messageId,
+                '🗑️ <b>QUITAR CORREO</b>\n\nEnvíame el <b>@usuario</b> al que le quitarás el correo:',
+                tecladoCancelarFlujo()
+            );
+        }
+
+        if (accion === 'cuentas') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            await responderCallback(cb.id);
+            return accionVerCuentas(chatId, usuario);
+        }
+
+        if (accion === 'usuarios') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            await responderCallback(cb.id);
+            return accionVerUsuarios(chatId);
+        }
+
+        if (accion === 'mis_clientes') {
+            await responderCallback(cb.id);
+            return accionVerMisClientes(chatId, usuario);
+        }
+
+        if (accion === 'mis_correos') {
+            await responderCallback(cb.id);
+            return accionVerMisCorreos(chatId, usuario);
+        }
+    }
+
+    // Selección de plataforma en Asignar
     if (cb.data.startsWith('asig_plat|')) {
         const platKey = normalizarPlataforma(cb.data.split('|')[1]);
-        let sesion = sesionesAsignar.get(sesKey);
+        let sesion = sesionesChat.get(sesKey);
         if (!sesion || !sesion.emails || !sesion.emails.length) {
             const extraida = extraerSesionDesdeTextoResumen(cb.message.text || '');
             if (extraida) sesion = extraida;
         }
         if (!sesion || !sesion.emails || !sesion.emails.length) {
-            return responderCallback(cb.id, 'Sesión expirada. Escribe /asignar de nuevo.', true);
+            return responderCallback(cb.id, 'Sesión expirada. Presiona /start.', true);
         }
 
+        sesion.tipo = 'ASIGNAR';
         sesion.plataforma = platKey;
         sesion.paso = 'ESPERANDO_DURACION';
-        sesionesAsignar.set(sesKey, sesion);
+        sesionesChat.set(sesKey, sesion);
 
         await responderCallback(cb.id, `Plataforma: ${PLATAFORMAS[platKey].nombre}`);
         return editarMensaje(
@@ -1830,27 +2201,29 @@ async function manejarCallback(cb) {
             messageId,
             `✅ Correo: <code>${sesion.emails.join(', ')}</code>\n` +
             `✅ Usuario: <b>@${sesion.usuarioObjetivo}</b>\n` +
-            `✅ Plataforma seleccionada: <b>${PLATAFORMAS[platKey].badge}</b>\n\n` +
-            `<b>4. 📅 Duración de la asignación:</b>\n` +
-            `Escribe la cantidad de días (por ejemplo: <code>30</code>).`
+            `✅ Plataforma: <b>${PLATAFORMAS[platKey].badge}</b>\n\n` +
+            `📅 Escribe la <b>cantidad de días</b> (por ejemplo: <code>30</code>):`,
+            tecladoCancelarFlujo()
         );
     }
 
+    // Confirmación final de Asignar
     if (cb.data === 'asig_confirm') {
-        let sesion = sesionesAsignar.get(sesKey);
+        let sesion = sesionesChat.get(sesKey);
         if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
             sesion = extraerSesionDesdeTextoResumen(cb.message.text || '');
         }
         if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
-            return responderCallback(cb.id, 'Datos incompletos. Usa /asignar.', true);
+            return responderCallback(cb.id, 'Datos incompletos. Presiona /start.', true);
         }
 
-        sesionesAsignar.delete(sesKey);
+        sesionesChat.delete(sesKey);
         await responderCallback(cb.id, 'Guardando asignación...');
         await guardarAsignacionConfirmada(chatId, usuario, sesion, messageId);
         return;
     }
 
+    // Botones de consulta de código de un correo
     const partesCb = cb.data.split('|');
     if (partesCb[0] === 'op') {
         let plataformaKey = 'NETFLIX';
