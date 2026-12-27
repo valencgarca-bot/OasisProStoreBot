@@ -30,18 +30,25 @@ const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
 const SONIDAYY_API_URL = (process.env.SONIDAYY_API_URL || 'https://sonidayy.emaargroup.org').replace(/\/+$/, '');
 const SONIDAYY_API_KEY = (process.env.SONIDAYY_API_KEY || 'yKyRsGS80x2qZmMlvXmLFbXMDjP356xONLZvgfZJyFI').trim();
 
+// 💰 TARIFAS Y GANANCIAS POR CUENTA (EN DÓLARES USD)
 const PLATAFORMAS = {
     NETFLIX: {
         key: 'NETFLIX',
         nombre: 'Netflix',
         badge: '🔴 NETFLIX',
-        icon: '🔴'
+        icon: '🔴',
+        costoUSD: 5.5,
+        ventaUSD: 9.0,
+        gananciaUSD: 3.5
     },
     DISNEY: {
         key: 'DISNEY',
         nombre: 'Disney+',
         badge: '🔵 DISNEY+',
-        icon: '🔵'
+        icon: '🔵',
+        costoUSD: 5.0,
+        ventaUSD: 6.0,
+        gananciaUSD: 1.0
     }
 };
 
@@ -49,6 +56,10 @@ function normalizarPlataforma(valor) {
     const v = String(valor || '').trim().toUpperCase();
     if (v.includes('DISNEY')) return 'DISNEY';
     return 'NETFLIX';
+}
+
+function fmtUSD(num) {
+    return `$${Number(num || 0).toFixed(2)} USD`;
 }
 
 // =========================================================================
@@ -162,6 +173,23 @@ db.serialize(() => {
         )
     `);
 
+    // 💰 Tabla histórica de ventas y ganancias en USD
+    db.run(`
+        CREATE TABLE IF NOT EXISTS ventas_ganancias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL,
+            asignado_a TEXT NOT NULL,
+            registrado_por TEXT NOT NULL,
+            plataforma TEXT NOT NULL,
+            tipo_movimiento TEXT NOT NULL DEFAULT 'VENTA',
+            costo_usd REAL NOT NULL,
+            venta_usd REAL NOT NULL,
+            ganancia_usd REAL NOT NULL,
+            fecha_iso TEXT NOT NULL,
+            creado_en DATETIME DEFAULT (datetime('now', 'localtime'))
+        )
+    `);
+
     for (const owner of ALL_OWNERS) {
         db.run(
             `INSERT INTO usuarios (username, rol, creado_por, activo)
@@ -178,6 +206,102 @@ db.serialize(() => {
         );
     }
 });
+
+// =========================================================================
+// 💰 REGISTRO Y CONSULTA DE GANANCIAS EN USD
+// =========================================================================
+async function registrarMovimientoGanancia({ email, asignadoA, registradoPor, plataformaKey, tipoMovimiento = 'VENTA' }) {
+    const plat = PLATAFORMAS[normalizarPlataforma(plataformaKey)];
+    const hoyISO = formatearFechaISO(obtenerFechaActualColombia());
+
+    await dbRun(
+        `INSERT INTO ventas_ganancias
+            (email, asignado_a, registrado_por, plataforma, tipo_movimiento, costo_usd, venta_usd, ganancia_usd, fecha_iso)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+            String(email).trim().toLowerCase(),
+            normalizarUsername(asignadoA),
+            normalizarUsername(registradoPor),
+            plat.key,
+            tipoMovimiento,
+            plat.costoUSD,
+            plat.ventaUSD,
+            plat.gananciaUSD,
+            hoyISO
+        ]
+    );
+
+    return plat;
+}
+
+async function obtenerResumenGanancias() {
+    const hoyISO = formatearFechaISO(obtenerFechaActualColombia());
+    const mesPrefijo = hoyISO.slice(0, 7); // YYYY-MM
+
+    const porPlataforma = await dbAll(`
+        SELECT
+            plataforma,
+            COUNT(*) AS cantidad,
+            COALESCE(SUM(costo_usd), 0) AS total_costo,
+            COALESCE(SUM(venta_usd), 0) AS total_venta,
+            COALESCE(SUM(ganancia_usd), 0) AS total_ganancia
+        FROM ventas_ganancias
+        GROUP BY plataforma
+    `);
+
+    const hoyRow = await dbGet(
+        `SELECT COUNT(*) AS cantidad, COALESCE(SUM(ganancia_usd), 0) AS ganancia
+         FROM ventas_ganancias WHERE fecha_iso = ?`,
+        [hoyISO]
+    );
+
+    const mesRow = await dbGet(
+        `SELECT COUNT(*) AS cantidad, COALESCE(SUM(ganancia_usd), 0) AS ganancia
+         FROM ventas_ganancias WHERE fecha_iso LIKE ?`,
+        [`${mesPrefijo}%`]
+    );
+
+    const activasRow = await dbAll(`
+        SELECT plataforma, COUNT(*) AS activas
+        FROM correos_asignados
+        WHERE estado = 'ACTIVO'
+        GROUP BY plataforma
+    `);
+
+    const mapPlat = new Map();
+    for (const r of porPlataforma) mapPlat.set(normalizarPlataforma(r.plataforma), r);
+
+    const mapActivas = new Map();
+    for (const r of activasRow) mapActivas.set(normalizarPlataforma(r.plataforma), Number(r.activas || 0));
+
+    const nf = mapPlat.get('NETFLIX') || { cantidad: 0, total_costo: 0, total_venta: 0, total_ganancia: 0 };
+    const ds = mapPlat.get('DISNEY') || { cantidad: 0, total_costo: 0, total_venta: 0, total_ganancia: 0 };
+
+    return {
+        netflix: {
+            cantidad: Number(nf.cantidad || 0),
+            activas: mapActivas.get('NETFLIX') || 0,
+            costo: Number(nf.total_costo || 0),
+            venta: Number(nf.total_venta || 0),
+            ganancia: Number(nf.total_ganancia || 0)
+        },
+        disney: {
+            cantidad: Number(ds.cantidad || 0),
+            activas: mapActivas.get('DISNEY') || 0,
+            costo: Number(ds.total_costo || 0),
+            venta: Number(ds.total_venta || 0),
+            ganancia: Number(ds.total_ganancia || 0)
+        },
+        totalCuentas: Number(nf.cantidad || 0) + Number(ds.cantidad || 0),
+        totalCosto: Number(nf.total_costo || 0) + Number(ds.total_costo || 0),
+        totalVenta: Number(nf.total_venta || 0) + Number(ds.total_venta || 0),
+        totalGanancia: Number(nf.total_ganancia || 0) + Number(ds.total_ganancia || 0),
+        hoyCantidad: Number(hoyRow?.cantidad || 0),
+        hoyGanancia: Number(hoyRow?.ganancia || 0),
+        mesCantidad: Number(mesRow?.cantidad || 0),
+        mesGanancia: Number(mesRow?.ganancia || 0)
+    };
+}
 
 // =========================================================================
 // 💬 SESIONES INTERACTIVAS PARA TODOS LOS BOTONES Y COMANDOS
@@ -1022,7 +1146,7 @@ function responderCallback(callbackQueryId, text = '', showAlert = false) {
 }
 
 // =========================================================================
-// 🎛️ MENÚ PRINCIPAL CON BOTONES POR ROL (IGUAL QUE AL ENVIAR UN CORREO)
+// 🎛️ MENÚ PRINCIPAL CON BOTONES POR ROL
 // =========================================================================
 function construirMenuPrincipal(usuario) {
     if (usuario.rol === 'OWNER') {
@@ -1049,6 +1173,9 @@ function construirMenuPrincipal(usuario) {
                     [
                         { text: '📋 Ver cuentas', callback_data: 'menu|cuentas' },
                         { text: '👥 Ver usuarios', callback_data: 'menu|usuarios' }
+                    ],
+                    [
+                        { text: '💰 Mis ganancias (USD)', callback_data: 'menu|ganancias' }
                     ]
                 ]
             }
@@ -1219,12 +1346,15 @@ async function mostrarResumenConfirmacion(chatId, sesion, editarMsgId = null) {
     const plat = PLATAFORMAS[normalizarPlataforma(sesion.plataforma)];
     const dias = sesion.duracionDias || 30;
     const correoDisplay = sesion.emails.join(', ');
+    const cant = sesion.emails.length;
+    const gananciaEst = (plat.gananciaUSD * cant).toFixed(2);
     const texto =
         `📋 <b>CONFIRMAR ASIGNACIÓN</b>\n` +
         `- 📧 Correo: <code>${correoDisplay}</code>\n` +
         `- 👤 Usuario: <b>@${sesion.usuarioObjetivo}</b>\n` +
         `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
-        `- 📅 Duración: <b>${dias} días</b>`;
+        `- 📅 Duración: <b>${dias} días</b>\n` +
+        `- 💰 Ganancia estimada: <b>+$${gananciaEst} USD</b>`;
 
     if (editarMsgId) {
         return editarMensaje(chatId, editarMsgId, texto, construirTecladoConfirmarAsignar());
@@ -1316,13 +1446,24 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId 
                 alerta_vencido_enviada = 0`,
             [email, usuarioObjetivo, usuario.username, plataformaKey, ciclo.dias, ciclo.compraISO, ciclo.vencimientoISO]
         );
+
+        await registrarMovimientoGanancia({
+            email,
+            asignadoA: usuarioObjetivo,
+            registradoPor: usuario.username,
+            plataformaKey,
+            tipoMovimiento: 'VENTA'
+        });
     }
+
+    const gananciaTotalOperacion = plat.gananciaUSD * emails.length;
 
     return responderResultado(
         `✅ <b>ASIGNACIÓN COMPLETADA (${plat.badge})</b>\n` +
         `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
         `- 📺 Plataforma: <b>${plat.badge}</b>\n` +
         `- Cantidad asignada: <b>${emails.length} correo(s)</b>\n` +
+        `- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaTotalOperacion)}</b> (${fmtUSD(plat.gananciaUSD)} c/u)\n` +
         `- Compra: <b>${ciclo.compraDMY}</b> | Vence: <b>${ciclo.vencimientoDMY}</b>\n\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         construirBloqueCuentasAsignadas(emails, plataformaKey)
@@ -1456,8 +1597,47 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
 }
 
 // =========================================================================
-// 📊 ACCIONES DIRECTAS DE LISTADO (USADAS POR BOTONES Y COMANDOS)
+// 📊 ACCIONES DIRECTAS DE LISTADO Y GANANCIAS (BOTONES Y COMANDOS)
 // =========================================================================
+async function accionVerGanancias(chatId, editarMsgId = null) {
+    const r = await obtenerResumenGanancias();
+
+    const texto =
+        `💰 <b>REPORTE DE GANANCIAS – OASIS PROSTORE</b>\n\n` +
+        `<b>📊 Tarifas por cuenta:</b>\n` +
+        `• 🔴 <b>Netflix:</b> Inversión <code>$5.50</code> → Venta <code>$9.00</code> = <b>+$3.50 USD</b> c/u\n` +
+        `• 🔵 <b>Disney+:</b> Inversión <code>$5.00</code> → Venta <code>$6.00</code> = <b>+$1.00 USD</b> c/u\n\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `🔴 <b>NETFLIX (${r.netflix.cantidad} mov. | ${r.netflix.activas} activas)</b>\n` +
+        `• Total vendido: <b>${fmtUSD(r.netflix.venta)}</b>\n` +
+        `• Total invertido: <b>${fmtUSD(r.netflix.costo)}</b>\n` +
+        `• Ganancia neta: <b>+${fmtUSD(r.netflix.ganancia)}</b>\n\n` +
+        `🔵 <b>DISNEY+ (${r.disney.cantidad} mov. | ${r.disney.activas} activas)</b>\n` +
+        `• Total vendido: <b>${fmtUSD(r.disney.venta)}</b>\n` +
+        `• Total invertido: <b>${fmtUSD(r.disney.costo)}</b>\n` +
+        `• Ganancia neta: <b>+${fmtUSD(r.disney.ganancia)}</b>\n\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `🏆 <b>TOTAL GENERAL (${r.totalCuentas} cuentas)</b>\n` +
+        `• Ventas totales: <b>${fmtUSD(r.totalVenta)}</b>\n` +
+        `• Inversión total: <b>${fmtUSD(r.totalCosto)}</b>\n` +
+        `• 💵 <b>GANANCIA NETA TOTAL: +${fmtUSD(r.totalGanancia)}</b>\n\n` +
+        `📅 <b>Hoy:</b> ${r.hoyCantidad} mov. → <b>+${fmtUSD(r.hoyGanancia)}</b>\n` +
+        `🗓️ <b>Este mes:</b> ${r.mesCantidad} mov. → <b>+${fmtUSD(r.mesGanancia)}</b>` +
+        pieFinConversacion();
+
+    const teclado = {
+        inline_keyboard: [
+            [{ text: '🔄 Sincronizar cuentas activas al contador', callback_data: 'ganancias|sync' }],
+            [{ text: '🏠 Volver al menú (/start)', callback_data: 'menu|inicio' }]
+        ]
+    };
+
+    if (editarMsgId) {
+        return editarMensaje(chatId, editarMsgId, texto, teclado);
+    }
+    return enviarMensaje(chatId, texto, teclado);
+}
+
 async function accionVerCuentas(chatId, usuario, filtroUser = '') {
     const limpio = normalizarUsername(filtroUser);
     const rows = limpio
@@ -1730,7 +1910,7 @@ async function manejarMensaje(msg) {
             }
         }
 
-        // 5. Flujo de renovar cuenta paso a paso
+        // 5. Flujo de renovar cuenta paso a paso (suma ganancia de renovación)
         if (sesionActiva.tipo === 'RENOVAR') {
             if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
                 const { usuarioObjetivo, emails } = extraerEmailsYUsuarioObjetivo(texto);
@@ -1758,9 +1938,10 @@ async function manejarMensaje(msg) {
             }
 
             let renovados = 0;
+            let gananciaRenov = 0;
             for (const email of sesionActiva.emails) {
                 const actual = await dbGet(
-                    `SELECT duracion_dias FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? ORDER BY id DESC LIMIT 1`,
+                    `SELECT duracion_dias, plataforma FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? ORDER BY id DESC LIMIT 1`,
                     [email, sesionActiva.usuarioObjetivo]
                 );
                 const ciclo = calcularCicloDias(actual ? actual.duracion_dias : 30);
@@ -1770,7 +1951,17 @@ async function manejarMensaje(msg) {
                      WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
                     [ciclo.compraISO, ciclo.vencimientoISO, email, sesionActiva.usuarioObjetivo]
                 );
-                if (resUpd.changes > 0) renovados++;
+                if (resUpd.changes > 0) {
+                    renovados++;
+                    const plat = await registrarMovimientoGanancia({
+                        email,
+                        asignadoA: sesionActiva.usuarioObjetivo,
+                        registradoPor: usuario.username,
+                        plataformaKey: actual ? actual.plataforma : 'NETFLIX',
+                        tipoMovimiento: 'RENOVACION'
+                    });
+                    gananciaRenov += plat.gananciaUSD;
+                }
             }
 
             sesionesChat.delete(sesKey);
@@ -1780,6 +1971,7 @@ async function manejarMensaje(msg) {
                 `🔄 <b>RENOVACIÓN COMPLETADA</b>\n` +
                 `- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n` +
                 `- Renovados: <b>${renovados}</b>\n` +
+                `- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaRenov)}</b>\n` +
                 `- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
                 pieFinConversacion(),
                 tecladoVolverMenu()
@@ -1847,6 +2039,11 @@ async function manejarMensaje(msg) {
     // =====================================================================
     // ⌨️ COMANDOS DE BARRA LATERAL (TAMBIÉN FUNCIONAN SIN ESCRIBIR PARÁMETROS)
     // =====================================================================
+    if (cmd === '/ganancias') {
+        if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede consultar las ganancias.');
+        return accionVerGanancias(chatId);
+    }
+
     if (cmd === '/crear_subadmin') {
         if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede crear subadmins.');
         const objetivo = normalizarUsername(partes[1]);
@@ -1926,9 +2123,10 @@ async function manejarMensaje(msg) {
             return enviarMensaje(chatId, '🔄 Envíame el <b>@usuario</b> al que le renovarás la cuenta:', tecladoCancelarFlujo());
         }
         let renovados = 0;
+        let gananciaRenov = 0;
         for (const email of emails) {
             const actual = await dbGet(
-                `SELECT duracion_dias FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? ORDER BY id DESC LIMIT 1`,
+                `SELECT duracion_dias, plataforma FROM correos_asignados WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? ORDER BY id DESC LIMIT 1`,
                 [email, usuarioObjetivo]
             );
             const ciclo = calcularCicloDias(actual ? actual.duracion_dias : 30);
@@ -1938,12 +2136,26 @@ async function manejarMensaje(msg) {
                  WHERE LOWER(email) = ? AND LOWER(asignado_a) = ?`,
                 [ciclo.compraISO, ciclo.vencimientoISO, email, usuarioObjetivo]
             );
-            if (resUpd.changes > 0) renovados++;
+            if (resUpd.changes > 0) {
+                renovados++;
+                const plat = await registrarMovimientoGanancia({
+                    email,
+                    asignadoA: usuarioObjetivo,
+                    registradoPor: usuario.username,
+                    plataformaKey: actual ? actual.plataforma : 'NETFLIX',
+                    tipoMovimiento: 'RENOVACION'
+                });
+                gananciaRenov += plat.gananciaUSD;
+            }
         }
         const cicloRef = calcularCicloDias(30);
         return enviarMensaje(
             chatId,
-            `🔄 <b>RENOVACIÓN COMPLETADA</b>\n- Usuario: <b>@${usuarioObjetivo}</b>\n- Renovados: <b>${renovados}</b>\n- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
+            `🔄 <b>RENOVACIÓN COMPLETADA</b>\n` +
+            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
+            `- Renovados: <b>${renovados}</b>\n` +
+            `- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaRenov)}</b>\n` +
+            `- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
             pieFinConversacion(),
             tecladoVolverMenu()
         );
@@ -1968,7 +2180,9 @@ async function manejarMensaje(msg) {
         }
         return enviarMensaje(
             chatId,
-            `🗑️ <b>CORREOS RETIRADOS</b>\n- Usuario: <b>@${usuarioObjetivo}</b>\n- Eliminados: <b>${eliminados}</b>` +
+            `🗑️ <b>CORREOS RETIRADOS</b>\n` +
+            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
+            `- Eliminados: <b>${eliminados}</b>` +
             pieFinConversacion(),
             tecladoVolverMenu()
         );
@@ -2046,6 +2260,34 @@ async function manejarCallback(cb) {
 
     const sesKey = claveSesion(chatId, fromUser.id);
 
+    // Sincronizar cuentas activas existentes al historial de ganancias (sin duplicar)
+    if (cb.data === 'ganancias|sync') {
+        if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+
+        const activas = await dbAll(`SELECT email, asignado_a, plataforma FROM correos_asignados WHERE estado = 'ACTIVO'`);
+        let importadas = 0;
+
+        for (const c of activas) {
+            const existe = await dbGet(
+                `SELECT id FROM ventas_ganancias WHERE LOWER(email) = ? AND LOWER(asignado_a) = ? AND plataforma = ? LIMIT 1`,
+                [String(c.email).toLowerCase(), String(c.asignado_a).toLowerCase(), normalizarPlataforma(c.plataforma)]
+            );
+            if (!existe) {
+                await registrarMovimientoGanancia({
+                    email: c.email,
+                    asignadoA: c.asignado_a,
+                    registradoPor: usuario.username,
+                    plataformaKey: c.plataforma,
+                    tipoMovimiento: 'SYNC_ACTIVA'
+                });
+                importadas++;
+            }
+        }
+
+        await responderCallback(cb.id, `Sincronizadas: ${importadas} cuentas nuevas.`, true);
+        return accionVerGanancias(chatId, messageId);
+    }
+
     // Cancelar cualquier flujo
     if (cb.data === 'flujo_cancel' || cb.data === 'asig_cancel') {
         sesionesChat.delete(sesKey);
@@ -2067,6 +2309,12 @@ async function manejarCallback(cb) {
             await responderCallback(cb.id);
             const menu = construirMenuPrincipal(usuario);
             return editarMensaje(chatId, messageId, menu.texto, menu.teclado);
+        }
+
+        if (accion === 'ganancias') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            await responderCallback(cb.id);
+            return accionVerGanancias(chatId, messageId);
         }
 
         if (accion === 'crear_cliente') {
