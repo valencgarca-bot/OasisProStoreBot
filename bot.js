@@ -23,8 +23,26 @@ const OWNER_TELEGRAM_IDS_ENV = (process.env.OWNER_TELEGRAM_IDS || '')
     .map(id => Number(id.trim()))
     .filter(id => Number.isFinite(id) && id > 0);
 
-const GMAIL_USER = process.env.GMAIL_USER || 'darciogarces@gmail.com';
-const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh';
+// 📧 Cuentas Gmail / IMAP (principal + secundaria)
+const GMAIL_ACCOUNTS = [
+    {
+        user: process.env.GMAIL_USER || 'darciogarces@gmail.com',
+        password: process.env.GMAIL_APP_PASSWORD || 'wkcidkcgtuapcnkh'
+    },
+    {
+        user: process.env.GMAIL_USER_2 || 'gilgilbertocontas@gmail.com',
+        password: process.env.GMAIL_APP_PASSWORD_2 || 'bkqofwabduhwlrot'
+    }
+];
+
+if (process.env.GMAIL_EXTRA_ACCOUNTS) {
+    for (const par of process.env.GMAIL_EXTRA_ACCOUNTS.split(';')) {
+        const [u, p] = par.split(':').map(s => (s || '').trim());
+        if (u && p && !GMAIL_ACCOUNTS.some(c => c.user.toLowerCase() === u.toLowerCase())) {
+            GMAIL_ACCOUNTS.push({ user: u, password: p });
+        }
+    }
+}
 
 // 🔗 Integración externa
 const SONIDAYY_API_URL = (process.env.SONIDAYY_API_URL || 'https://sonidayy.emaargroup.org').replace(/\/+$/, '');
@@ -173,7 +191,6 @@ db.serialize(() => {
         )
     `);
 
-    // 💰 Tabla histórica de ventas y ganancias en USD guiada por fecha_compra
     db.run(`
         CREATE TABLE IF NOT EXISTS ventas_ganancias (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,7 +261,6 @@ async function registrarMovimientoGanancia({ email, asignadoA, registradoPor, pl
     return plat;
 }
 
-// Sincroniza automáticamente las cuentas de correos_asignados usando su fecha_compra real
 async function sincronizarHistorialDesdeAsignaciones(registradoPor = 'SYSTEM') {
     const todas = await dbAll(`
         SELECT email, asignado_a, asignado_por, plataforma, fecha_compra, estado
@@ -282,13 +298,12 @@ async function sincronizarHistorialDesdeAsignaciones(registradoPor = 'SYSTEM') {
 }
 
 async function obtenerResumenGanancias() {
-    // Asegura que todas las cuentas asignadas existentes estén contabilizadas con su fecha_compra
     await sincronizarHistorialDesdeAsignaciones('SYSTEM');
 
     const ahoraCol = obtenerFechaActualColombia();
     const hoyISO = formatearFechaISO(ahoraCol);
     const hace7DiasISO = formatearFechaISO(new Date(ahoraCol.getTime() - 6 * 24 * 60 * 60 * 1000));
-    const mesPrefijo = hoyISO.slice(0, 7); // YYYY-MM
+    const mesPrefijo = hoyISO.slice(0, 7);
 
     const porPlataforma = await dbAll(`
         SELECT
@@ -302,38 +317,25 @@ async function obtenerResumenGanancias() {
     `);
 
     const hoyRow = await dbGet(
-        `SELECT
-            COUNT(*) AS cantidad,
-            COALESCE(SUM(venta_usd), 0) AS venta,
-            COALESCE(SUM(ganancia_usd), 0) AS ganancia
+        `SELECT COUNT(*) AS cantidad, COALESCE(SUM(venta_usd), 0) AS venta, COALESCE(SUM(ganancia_usd), 0) AS ganancia
          FROM ventas_ganancias WHERE fecha_iso = ?`,
         [hoyISO]
     );
 
     const semanaRow = await dbGet(
-        `SELECT
-            COUNT(*) AS cantidad,
-            COALESCE(SUM(venta_usd), 0) AS venta,
-            COALESCE(SUM(ganancia_usd), 0) AS ganancia
+        `SELECT COUNT(*) AS cantidad, COALESCE(SUM(venta_usd), 0) AS venta, COALESCE(SUM(ganancia_usd), 0) AS ganancia
          FROM ventas_ganancias WHERE fecha_iso >= ? AND fecha_iso <= ?`,
         [hace7DiasISO, hoyISO]
     );
 
     const mesRow = await dbGet(
-        `SELECT
-            COUNT(*) AS cantidad,
-            COALESCE(SUM(venta_usd), 0) AS venta,
-            COALESCE(SUM(ganancia_usd), 0) AS ganancia
+        `SELECT COUNT(*) AS cantidad, COALESCE(SUM(venta_usd), 0) AS venta, COALESCE(SUM(ganancia_usd), 0) AS ganancia
          FROM ventas_ganancias WHERE fecha_iso LIKE ?`,
         [`${mesPrefijo}%`]
     );
 
     const ultimasFechas = await dbAll(`
-        SELECT
-            fecha_iso,
-            COUNT(*) AS cantidad,
-            COALESCE(SUM(venta_usd), 0) AS venta,
-            COALESCE(SUM(ganancia_usd), 0) AS ganancia
+        SELECT fecha_iso, COUNT(*) AS cantidad, COALESCE(SUM(venta_usd), 0) AS venta, COALESCE(SUM(ganancia_usd), 0) AS ganancia
         FROM ventas_ganancias
         GROUP BY fecha_iso
         ORDER BY fecha_iso DESC
@@ -520,31 +522,11 @@ function construirBloqueCuentasAsignadas(emails, plataformaKey = 'NETFLIX') {
 // 🎯 OPCIONES RESUMIDAS CON EMOJIS Y PERMISOS POR ROL
 // =========================================================================
 const OPCIONES_CORREO = {
-    temp_access: {
-        boton: '⏳ Acceso temporal',
-        label: 'Acceso temporal',
-        soloAdmin: false
-    },
-    signin_code: {
-        boton: '🔢 Código inicio sesión',
-        label: 'Código inicio sesión',
-        soloAdmin: false
-    },
-    new_login_request: {
-        boton: '📲 Nueva solicitud sesión',
-        label: 'Nueva solicitud sesión',
-        soloAdmin: false
-    },
-    reset_password: {
-        boton: '🔑 Restablecer contraseña',
-        label: 'Restablecer contraseña',
-        soloAdmin: true
-    },
-    verification_code: {
-        boton: '✅ Código verificación',
-        label: 'Código verificación',
-        soloAdmin: true
-    }
+    temp_access: { boton: '⏳ Acceso temporal', label: 'Acceso temporal', soloAdmin: false },
+    signin_code: { boton: '🔢 Código inicio sesión', label: 'Código inicio sesión', soloAdmin: false },
+    new_login_request: { boton: '📲 Nueva solicitud sesión', label: 'Nueva solicitud sesión', soloAdmin: false },
+    reset_password: { boton: '🔑 Restablecer contraseña', label: 'Restablecer contraseña', soloAdmin: true },
+    verification_code: { boton: '✅ Código verificación', label: 'Código verificación', soloAdmin: true }
 };
 
 function usuarioPuedeUsarOpcion(rol, opcionKey) {
@@ -566,9 +548,7 @@ function apiExternaRequest(method, apiPath, bodyObj = null) {
         }
         const urlObj = new URL(`${SONIDAYY_API_URL}${apiPath}`);
         const payload = bodyObj ? JSON.stringify(bodyObj) : null;
-        const headers = {
-            'X-Api-Key': SONIDAYY_API_KEY
-        };
+        const headers = { 'X-Api-Key': SONIDAYY_API_KEY };
         if (payload) {
             headers['Content-Type'] = 'application/json';
             headers['Content-Length'] = Buffer.byteLength(payload);
@@ -656,17 +636,9 @@ async function buscarEnApiExterna(correoCuenta, opcionKey) {
         if (resp.statusCode === 200 && resp.data && resp.data.results && resp.data.results[emailLimpio]) {
             const entry = resp.data.results[emailLimpio];
             if (entry.found) {
-                return {
-                    success: true,
-                    code: entry.code || null,
-                    link: entry.link || null,
-                    details: null
-                };
+                return { success: true, code: entry.code || null, link: entry.link || null, details: null };
             }
-            return {
-                success: false,
-                error: 'No se encontró un mensaje coincidente para esa opción.'
-            };
+            return { success: false, error: 'No se encontró un mensaje coincidente para esa opción.' };
         }
 
         return { success: false, error: 'No se encontró un mensaje coincidente para esa opción.' };
@@ -916,11 +888,11 @@ function analizarCorreoEstricto(mail, opcionKey, plataformaKey = 'NETFLIX') {
     return { success: false };
 }
 
-async function revisarGmailUnaVez(correoCuenta, opcionKey, plataformaKey = 'NETFLIX') {
+async function revisarCuentaImap(cuenta, correoCuenta, opcionKey, plataformaKey = 'NETFLIX') {
     const config = {
         imap: {
-            user: GMAIL_USER,
-            password: GMAIL_APP_PASSWORD,
+            user: cuenta.user,
+            password: cuenta.password,
             host: 'imap.gmail.com',
             port: 993,
             tls: true,
@@ -973,6 +945,19 @@ async function revisarGmailUnaVez(correoCuenta, opcionKey, plataformaKey = 'NETF
             try { connection.end(); } catch (_) {}
         }
     }
+}
+
+async function revisarGmailUnaVez(correoCuenta, opcionKey, plataformaKey = 'NETFLIX') {
+    const resultados = await Promise.allSettled(
+        GMAIL_ACCOUNTS.map(cuenta => revisarCuentaImap(cuenta, correoCuenta, opcionKey, plataformaKey))
+    );
+
+    for (const r of resultados) {
+        if (r.status === 'fulfilled' && r.value && r.value.success) {
+            return r.value;
+        }
+    }
+    return { success: false };
 }
 
 async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = 'NETFLIX', maxSegundos = 16) {
@@ -1850,19 +1835,14 @@ async function manejarMensaje(msg) {
 
     const sesKey = claveSesion(chatId, fromUser.id);
 
-    // Si envía /start, /panel o /ayuda, limpia cualquier flujo pendiente y muestra el menú de botones
     if (cmd === '/start' || cmd === '/ayuda' || cmd === '/panel') {
         sesionesChat.delete(sesKey);
         const menu = construirMenuPrincipal(usuario);
         return enviarMensaje(chatId, menu.texto, menu.teclado);
     }
 
-    // =====================================================================
-    // 🔄 PROCESAR RESPUESTAS DE FLUJOS INTERACTIVOS ACTIVOS
-    // =====================================================================
     const sesionActiva = sesionesChat.get(sesKey);
     if (sesionActiva && !cmd.startsWith('/')) {
-        // 1. Crear cliente
         if (sesionActiva.tipo === 'CREAR_CLIENTE') {
             const objetivo = normalizarUsername(texto);
             if (!objetivo || !/^[a-z0-9_]{3,32}$/.test(objetivo)) {
@@ -1889,14 +1869,9 @@ async function manejarMensaje(msg) {
                 [objetivo, usuario.username, usuario.username]
             );
             sesionesChat.delete(sesKey);
-            return enviarMensaje(
-                chatId,
-                `✅ <b>Cliente @${objetivo} creado correctamente, Jefe.</b>` + pieFinConversacion(),
-                tecladoVolverMenu()
-            );
+            return enviarMensaje(chatId, `✅ <b>Cliente @${objetivo} creado correctamente, Jefe.</b>` + pieFinConversacion(), tecladoVolverMenu());
         }
 
-        // 2. Crear subadmin
         if (sesionActiva.tipo === 'CREAR_SUBADMIN') {
             const objetivo = normalizarUsername(texto);
             if (!objetivo || !/^[a-z0-9_]{3,32}$/.test(objetivo)) {
@@ -1913,14 +1888,9 @@ async function manejarMensaje(msg) {
                 [objetivo, usuario.username, usuario.username]
             );
             sesionesChat.delete(sesKey);
-            return enviarMensaje(
-                chatId,
-                `✅ <b>Segundo administrador @${objetivo} creado correctamente, Jefe.</b>` + pieFinConversacion(),
-                tecladoVolverMenu()
-            );
+            return enviarMensaje(chatId, `✅ <b>Segundo administrador @${objetivo} creado correctamente, Jefe.</b>` + pieFinConversacion(), tecladoVolverMenu());
         }
 
-        // 3. Desactivar usuario o cliente
         if (sesionActiva.tipo === 'ELIMINAR_USUARIO' || sesionActiva.tipo === 'ELIMINAR_CLIENTE') {
             const objetivo = normalizarUsername(texto);
             if (!objetivo || esDuenoPorNombre(objetivo)) {
@@ -1940,14 +1910,9 @@ async function manejarMensaje(msg) {
             }
             await dbRun(`UPDATE usuarios SET activo = 0 WHERE LOWER(username) = ?`, [objetivo]);
             sesionesChat.delete(sesKey);
-            return enviarMensaje(
-                chatId,
-                `🚫 <b>Usuario @${objetivo} desactivado correctamente.</b>` + pieFinConversacion(),
-                tecladoVolverMenu()
-            );
+            return enviarMensaje(chatId, `🚫 <b>Usuario @${objetivo} desactivado correctamente.</b>` + pieFinConversacion(), tecladoVolverMenu());
         }
 
-        // 4. Flujo de asignar correo paso a paso
         if (sesionActiva.tipo === 'ASIGNAR') {
             if (sesionActiva.paso === 'ESPERANDO_CORREO') {
                 const { emails, usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(texto);
@@ -1961,36 +1926,27 @@ async function manejarMensaje(msg) {
                     sesionesChat.set(sesKey, sesionActiva);
                     return enviarMensaje(
                         chatId,
-                        `✅ Correo: <code>${emails.join(', ')}</code>\n` +
-                        `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n` +
-                        `<b>Selecciona la plataforma:</b>`,
+                        `✅ Correo: <code>${emails.join(', ')}</code>\n✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n<b>Selecciona la plataforma:</b>`,
                         construirTecladoPlataformasAsignar()
                     );
                 }
 
                 sesionActiva.paso = 'ESPERANDO_USUARIO';
                 sesionesChat.set(sesKey, sesionActiva);
-                return enviarMensaje(
-                    chatId,
-                    `✅ Correo: <code>${emails.join(', ')}</code>\n\n` +
-                    `👤 Ahora envíame el <b>@usuario</b> al que se le asignará (ej. <code>@cliente</code>):`,
-                    tecladoCancelarFlujo()
-                );
+                return enviarMensaje(chatId, `✅ Correo: <code>${emails.join(', ')}</code>\n\n👤 Ahora envíame el <b>@usuario</b> al que se le asignará:`, tecladoCancelarFlujo());
             }
 
             if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
                 const { usuarioObjetivo } = extraerEmailsYUsuarioObjetivo(texto);
                 if (!usuarioObjetivo) {
-                    return enviarMensaje(chatId, '👤 Envíame un <b>@usuario</b> válido (ej. <code>@cliente</code>):', tecladoCancelarFlujo());
+                    return enviarMensaje(chatId, '👤 Envíame un <b>@usuario</b> válido:', tecladoCancelarFlujo());
                 }
                 sesionActiva.usuarioObjetivo = usuarioObjetivo;
                 sesionActiva.paso = 'ESPERANDO_PLATAFORMA';
                 sesionesChat.set(sesKey, sesionActiva);
                 return enviarMensaje(
                     chatId,
-                    `✅ Correo: <code>${sesionActiva.emails.join(', ')}</code>\n` +
-                    `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n` +
-                    `<b>Selecciona la plataforma:</b>`,
+                    `✅ Correo: <code>${sesionActiva.emails.join(', ')}</code>\n✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n<b>Selecciona la plataforma:</b>`,
                     construirTecladoPlataformasAsignar()
                 );
             }
@@ -1999,7 +1955,7 @@ async function manejarMensaje(msg) {
                 const matchDias = texto.match(/\d{1,3}/);
                 const dias = matchDias ? parseInt(matchDias[0], 10) : NaN;
                 if (!dias || dias < 1 || dias > 365) {
-                    return enviarMensaje(chatId, '📅 Ingresa una duración válida entre <b>1</b> y <b>365</b> días (ej. <code>30</code>):', tecladoCancelarFlujo());
+                    return enviarMensaje(chatId, '📅 Ingresa una duración válida entre <b>1</b> y <b>365</b> días:', tecladoCancelarFlujo());
                 }
                 sesionActiva.duracionDias = dias;
                 sesionActiva.paso = 'ESPERANDO_CONFIRMACION';
@@ -2008,7 +1964,6 @@ async function manejarMensaje(msg) {
             }
         }
 
-        // 5. Flujo de renovar cuenta paso a paso (suma ganancia de renovación con fecha de hoy)
         if (sesionActiva.tipo === 'RENOVAR') {
             if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
                 const { usuarioObjetivo, emails } = extraerEmailsYUsuarioObjetivo(texto);
@@ -2021,11 +1976,7 @@ async function manejarMensaje(msg) {
                 } else {
                     sesionActiva.paso = 'ESPERANDO_CORREO';
                     sesionesChat.set(sesKey, sesionActiva);
-                    return enviarMensaje(
-                        chatId,
-                        `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n📧 Ahora envíame el <b>correo</b> a renovar:`,
-                        tecladoCancelarFlujo()
-                    );
+                    return enviarMensaje(chatId, `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n📧 Ahora envíame el <b>correo</b> a renovar:`, tecladoCancelarFlujo());
                 }
             } else if (sesionActiva.paso === 'ESPERANDO_CORREO') {
                 const { emails } = extraerEmailsYUsuarioObjetivo(texto);
@@ -2067,17 +2018,11 @@ async function manejarMensaje(msg) {
             const cicloRef = calcularCicloDias(30);
             return enviarMensaje(
                 chatId,
-                `🔄 <b>RENOVACIÓN COMPLETADA</b>\n` +
-                `- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n` +
-                `- Renovados: <b>${renovados}</b>\n` +
-                `- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaRenov)}</b>\n` +
-                `- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
-                pieFinConversacion(),
+                `🔄 <b>RENOVACIÓN COMPLETADA</b>\n- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n- Renovados: <b>${renovados}</b>\n- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaRenov)}</b>\n- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` + pieFinConversacion(),
                 tecladoVolverMenu()
             );
         }
 
-        // 6. Flujo de quitar correo paso a paso
         if (sesionActiva.tipo === 'QUITAR') {
             if (sesionActiva.paso === 'ESPERANDO_USUARIO') {
                 const { usuarioObjetivo, emails } = extraerEmailsYUsuarioObjetivo(texto);
@@ -2100,11 +2045,7 @@ async function manejarMensaje(msg) {
                 } else {
                     sesionActiva.paso = 'ESPERANDO_CORREO';
                     sesionesChat.set(sesKey, sesionActiva);
-                    return enviarMensaje(
-                        chatId,
-                        `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n📧 Ahora envíame el <b>correo</b> que deseas quitar:`,
-                        tecladoCancelarFlujo()
-                    );
+                    return enviarMensaje(chatId, `✅ Usuario: <b>@${usuarioObjetivo}</b>\n\n📧 Ahora envíame el <b>correo</b> que deseas quitar:`, tecladoCancelarFlujo());
                 }
             } else if (sesionActiva.paso === 'ESPERANDO_CORREO') {
                 const { emails } = extraerEmailsYUsuarioObjetivo(texto);
@@ -2124,20 +2065,10 @@ async function manejarMensaje(msg) {
             }
 
             sesionesChat.delete(sesKey);
-            return enviarMensaje(
-                chatId,
-                `🗑️ <b>CORREOS RETIRADOS</b>\n` +
-                `- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n` +
-                `- Eliminados: <b>${eliminados}</b>` +
-                pieFinConversacion(),
-                tecladoVolverMenu()
-            );
+            return enviarMensaje(chatId, `🗑️ <b>CORREOS RETIRADOS</b>\n- Usuario: <b>@${sesionActiva.usuarioObjetivo}</b>\n- Eliminados: <b>${eliminados}</b>` + pieFinConversacion(), tecladoVolverMenu());
         }
     }
 
-    // =====================================================================
-    // ⌨️ COMANDOS DE BARRA LATERAL (TAMBIÉN FUNCIONAN SIN ESCRIBIR PARÁMETROS)
-    // =====================================================================
     if (cmd === '/ganancias') {
         if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede consultar las ganancias.');
         return accionVerGanancias(chatId);
@@ -2251,12 +2182,7 @@ async function manejarMensaje(msg) {
         const cicloRef = calcularCicloDias(30);
         return enviarMensaje(
             chatId,
-            `🔄 <b>RENOVACIÓN COMPLETADA</b>\n` +
-            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
-            `- Renovados: <b>${renovados}</b>\n` +
-            `- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaRenov)}</b>\n` +
-            `- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` +
-            pieFinConversacion(),
+            `🔄 <b>RENOVACIÓN COMPLETADA</b>\n- Usuario: <b>@${usuarioObjetivo}</b>\n- Renovados: <b>${renovados}</b>\n- 💰 Ganancia registrada: <b>+${fmtUSD(gananciaRenov)}</b>\n- Nuevo vencimiento: <b>${cicloRef.vencimientoDMY}</b>` + pieFinConversacion(),
             tecladoVolverMenu()
         );
     }
@@ -2278,14 +2204,7 @@ async function manejarMensaje(msg) {
             );
             if (delRes.changes > 0) eliminados++;
         }
-        return enviarMensaje(
-            chatId,
-            `🗑️ <b>CORREOS RETIRADOS</b>\n` +
-            `- Usuario: <b>@${usuarioObjetivo}</b>\n` +
-            `- Eliminados: <b>${eliminados}</b>` +
-            pieFinConversacion(),
-            tecladoVolverMenu()
-        );
+        return enviarMensaje(chatId, `🗑️ <b>CORREOS RETIRADOS</b>\n- Usuario: <b>@${usuarioObjetivo}</b>\n- Eliminados: <b>${eliminados}</b>` + pieFinConversacion(), tecladoVolverMenu());
     }
 
     if (cmd === '/usuarios') {
@@ -2307,9 +2226,6 @@ async function manejarMensaje(msg) {
         return accionVerMisCorreos(chatId, usuario);
     }
 
-    // =====================================================================
-    // ✉️ SI ENVÍA UN CORREO DIRECTAMENTE, MUESTRA LOS BOTONES DE CONSULTA
-    // =====================================================================
     const matchEmail = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
     if (matchEmail) {
         const email = matchEmail[0].toLowerCase();
@@ -2360,7 +2276,6 @@ async function manejarCallback(cb) {
 
     const sesKey = claveSesion(chatId, fromUser.id);
 
-    // Sincronizar cuentas existentes al historial de ganancias usando su fecha_compra
     if (cb.data === 'ganancias|sync') {
         if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
         const importadas = await sincronizarHistorialDesdeAsignaciones(usuario.username);
@@ -2368,19 +2283,12 @@ async function manejarCallback(cb) {
         return accionVerGanancias(chatId, messageId);
     }
 
-    // Cancelar cualquier flujo
     if (cb.data === 'flujo_cancel' || cb.data === 'asig_cancel') {
         sesionesChat.delete(sesKey);
         await responderCallback(cb.id, 'Operación cancelada.');
-        return editarMensaje(
-            chatId,
-            messageId,
-            '❌ <b>Operación cancelada.</b>' + pieFinConversacion(),
-            tecladoVolverMenu()
-        );
+        return editarMensaje(chatId, messageId, '❌ <b>Operación cancelada.</b>' + pieFinConversacion(), tecladoVolverMenu());
     }
 
-    // Botones del menú principal
     if (cb.data.startsWith('menu|')) {
         const accion = cb.data.split('|')[1];
         sesionesChat.delete(sesKey);
@@ -2390,123 +2298,72 @@ async function manejarCallback(cb) {
             const menu = construirMenuPrincipal(usuario);
             return editarMensaje(chatId, messageId, menu.texto, menu.teclado);
         }
-
         if (accion === 'ganancias') {
             if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
             await responderCallback(cb.id, 'Calculando por fechas...');
             return accionVerGanancias(chatId, messageId);
         }
-
         if (accion === 'crear_cliente') {
-            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
-                return responderCallback(cb.id, 'Sin permiso.', true);
-            }
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
             sesionesChat.set(sesKey, { tipo: 'CREAR_CLIENTE' });
             await responderCallback(cb.id);
-            return editarMensaje(
-                chatId,
-                messageId,
-                '➕ <b>CREAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> del cliente que deseas crear\n<i>(ejemplo:</i> <code>@nicolita2112</code><i>)</i>:',
-                tecladoCancelarFlujo()
-            );
+            return editarMensaje(chatId, messageId, '➕ <b>CREAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> del cliente que deseas crear:', tecladoCancelarFlujo());
         }
-
         if (accion === 'crear_subadmin') {
             if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
             sesionesChat.set(sesKey, { tipo: 'CREAR_SUBADMIN' });
             await responderCallback(cb.id);
-            return editarMensaje(
-                chatId,
-                messageId,
-                '🛡️ <b>CREAR SEGUNDO ADMINISTRADOR</b>\n\nEnvíame el <b>@usuario</b> del subadmin:',
-                tecladoCancelarFlujo()
-            );
+            return editarMensaje(chatId, messageId, '🛡️ <b>CREAR SEGUNDO ADMINISTRADOR</b>\n\nEnvíame el <b>@usuario</b> del subadmin:', tecladoCancelarFlujo());
         }
-
         if (accion === 'eliminar_usuario') {
             if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
             sesionesChat.set(sesKey, { tipo: 'ELIMINAR_USUARIO' });
             await responderCallback(cb.id);
-            return editarMensaje(
-                chatId,
-                messageId,
-                '🚫 <b>DESACTIVAR USUARIO</b>\n\nEnvíame el <b>@usuario</b> que deseas desactivar:',
-                tecladoCancelarFlujo()
-            );
+            return editarMensaje(chatId, messageId, '🚫 <b>DESACTIVAR USUARIO</b>\n\nEnvíame el <b>@usuario</b> que deseas desactivar:', tecladoCancelarFlujo());
         }
-
         if (accion === 'eliminar_cliente') {
-            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
-                return responderCallback(cb.id, 'Sin permiso.', true);
-            }
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
             sesionesChat.set(sesKey, { tipo: 'ELIMINAR_CLIENTE' });
             await responderCallback(cb.id);
-            return editarMensaje(
-                chatId,
-                messageId,
-                '🚫 <b>DESACTIVAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> de tu cliente:',
-                tecladoCancelarFlujo()
-            );
+            return editarMensaje(chatId, messageId, '🚫 <b>DESACTIVAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> de tu cliente:', tecladoCancelarFlujo());
         }
-
         if (accion === 'asignar') {
-            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
-                return responderCallback(cb.id, 'Sin permiso.', true);
-            }
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
             await responderCallback(cb.id);
             return iniciarFlujoAsignar(chatId, fromUser, usuario, '', messageId);
         }
-
         if (accion === 'renovar') {
             if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
             sesionesChat.set(sesKey, { tipo: 'RENOVAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
             await responderCallback(cb.id);
-            return editarMensaje(
-                chatId,
-                messageId,
-                '🔄 <b>RENOVAR CUENTA</b>\n\nEnvíame el <b>@usuario</b> dueño de la cuenta a renovar:',
-                tecladoCancelarFlujo()
-            );
+            return editarMensaje(chatId, messageId, '🔄 <b>RENOVAR CUENTA</b>\n\nEnvíame el <b>@usuario</b> dueño de la cuenta a renovar:', tecladoCancelarFlujo());
         }
-
         if (accion === 'quitar') {
-            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') {
-                return responderCallback(cb.id, 'Sin permiso.', true);
-            }
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
             sesionesChat.set(sesKey, { tipo: 'QUITAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
             await responderCallback(cb.id);
-            return editarMensaje(
-                chatId,
-                messageId,
-                '🗑️ <b>QUITAR CORREO</b>\n\nEnvíame el <b>@usuario</b> al que le quitarás el correo:',
-                tecladoCancelarFlujo()
-            );
+            return editarMensaje(chatId, messageId, '🗑️ <b>QUITAR CORREO</b>\n\nEnvíame el <b>@usuario</b> al que le quitarás el correo:', tecladoCancelarFlujo());
         }
-
         if (accion === 'cuentas') {
             if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
             await responderCallback(cb.id);
             return accionVerCuentas(chatId, usuario);
         }
-
         if (accion === 'usuarios') {
             if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
             await responderCallback(cb.id);
             return accionVerUsuarios(chatId);
         }
-
         if (accion === 'mis_clientes') {
             await responderCallback(cb.id);
             return accionVerMisClientes(chatId, usuario);
         }
-
         if (accion === 'mis_correos') {
             await responderCallback(cb.id);
             return accionVerMisCorreos(chatId, usuario);
         }
     }
 
-    // Selección de plataforma en Asignar
     if (cb.data.startsWith('asig_plat|')) {
         const platKey = normalizarPlataforma(cb.data.split('|')[1]);
         let sesion = sesionesChat.get(sesKey);
@@ -2527,15 +2384,11 @@ async function manejarCallback(cb) {
         return editarMensaje(
             chatId,
             messageId,
-            `✅ Correo: <code>${sesion.emails.join(', ')}</code>\n` +
-            `✅ Usuario: <b>@${sesion.usuarioObjetivo}</b>\n` +
-            `✅ Plataforma: <b>${PLATAFORMAS[platKey].badge}</b>\n\n` +
-            `📅 Escribe la <b>cantidad de días</b> (por ejemplo: <code>30</code>):`,
+            `✅ Correo: <code>${sesion.emails.join(', ')}</code>\n✅ Usuario: <b>@${sesion.usuarioObjetivo}</b>\n✅ Plataforma: <b>${PLATAFORMAS[platKey].badge}</b>\n\n📅 Escribe la <b>cantidad de días</b> (por ejemplo: <code>30</code>):`,
             tecladoCancelarFlujo()
         );
     }
 
-    // Confirmación final de Asignar
     if (cb.data === 'asig_confirm') {
         let sesion = sesionesChat.get(sesKey);
         if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
@@ -2551,7 +2404,6 @@ async function manejarCallback(cb) {
         return;
     }
 
-    // Botones de consulta de código de un correo
     const partesCb = cb.data.split('|');
     if (partesCb[0] === 'op') {
         let plataformaKey = 'NETFLIX';
