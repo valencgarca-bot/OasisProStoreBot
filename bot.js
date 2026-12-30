@@ -1195,6 +1195,8 @@ async function manejarPostCanalInbox(post) {
     const emails = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
     if (!emails.length) return;
 
+    console.log(`📡 [${INBOX_CHANNEL_NAME}] msg_id=${post.message_id} correos=${emails.join(', ')}`);
+
     for (const email of emails) {
         await dbRun(
             `INSERT INTO inbox_mensajes_raw (email, channel_id, message_id, actualizado_en)
@@ -1712,7 +1714,7 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
     // 1. Si el correo tiene mensaje en el canal inbox #89, reenviarlo tal cual
     const refCanal = await buscarUltimoMensajeCanal(emailLimpio);
     if (refCanal) {
-        const copia = await copiarMensajeCanal(chatId, refCanal.message_id);
+        const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
         if (copia && copia.data && copia.data.ok) {
             await dbRun(
                 `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
@@ -1722,8 +1724,7 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
             return editarMensaje(
                 chatId,
                 messageId,
-                `✅ <b>Mensaje reenviado (${plat.badge})</b>\n📧 Correo: <code>${emailLimpio}</code>` + pieFinConversacion(),
-                botonReintentar(opcionKey, emailLimpio, platKey)
+                `✅ <b>Mensaje reenviado (${plat.badge})</b>\n📧 Correo: <code>${emailLimpio}</code>`
             );
         }
     }
@@ -2335,7 +2336,7 @@ async function manejarMensaje(msg) {
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
 
-        // Si el correo llegó al canal inbox #89, reenviarlo directamente tal cual al cliente
+        // Si el correo está en el canal inbox #89, reenviarlo tal cual y NO mostrar opciones
         const refCanal = await buscarUltimoMensajeCanal(email);
         if (refCanal) {
             const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
