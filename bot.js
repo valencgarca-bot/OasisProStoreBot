@@ -207,20 +207,6 @@ db.serialize(() => {
         )
     `);
 
-    db.run(`
-        CREATE TABLE IF NOT EXISTS canal_mensajes_codigo (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id TEXT NOT NULL,
-            message_id INTEGER NOT NULL,
-            emails_json TEXT NOT NULL,
-            codigo_extraido TEXT,
-            enlace_extraido TEXT,
-            texto_raw TEXT NOT NULL,
-            fecha_unix INTEGER NOT NULL,
-            UNIQUE(chat_id, message_id)
-        )
-    `);
-
     for (const owner of ALL_OWNERS) {
         db.run(
             `INSERT INTO usuarios (username, rol, creado_por, activo)
@@ -1618,93 +1604,6 @@ setTimeout(() => sincronizarHistorialDesdeAsignaciones('SYSTEM').catch(() => {})
 setInterval(verificarVencimientosYAlertas, 30 * 60 * 1000);
 
 // =========================================================================
-// 📡 INTEGRACIÓN CANAL TELEGRAM EN TIEMPO REAL (TEXTO ENRIQUECIDO + SQLITE)
-// =========================================================================
-const CANALES_CODIGOS_IDS = new Set(
-    String(process.env.CHANNEL_CODIGOS_IDS || '-1005675121534')
-        .split(/[,\s;]+/)
-        .map(v => v.trim())
-        .filter(Boolean)
-);
-
-function extraerTextoCanal(msg) {
-    if (!msg) return '';
-    const base = msg.text || msg.caption || '';
-    return unirDigitosEspaciados(String(base))
-        .replace(/[\u200B-\u200D\uFEFF]/g, ' ')
-        .replace(/\r\n/g, '\n')
-        .replace(/[ \t]+/g, ' ')
-        .trim();
-}
-
-function parsearMensajeCanal(textoRaw) {
-    const texto = String(textoRaw || '').replace(/\r\n/g, '\n');
-    const emails = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
-    const matchCodigo =
-        texto.match(/(?:Sign-?in\s*Code\s*\/\s*Pin|Code\s*\/\s*Pin|Pin|Code|C[oó]digo)\s*:\s*([A-Z0-9]{4,8})/i) ||
-        texto.match(/\b(\d{4,8})\b/);
-    const matchEnlace = texto.match(/https?:\/\/[^\s<>()"]+/i);
-    return {
-        emails,
-        codigo: matchCodigo ? matchCodigo[1].trim() : null,
-        enlace: matchEnlace ? matchEnlace[0].trim() : null,
-        textoLimpio: texto.trim()
-    };
-}
-
-async function procesarPostCanalEnTiempoReal(msg) {
-    if (!msg || !msg.chat) return false;
-    const chatIdStr = String(msg.chat.id);
-    if (!CANALES_CODIGOS_IDS.has(chatIdStr)) return false;
-
-    const textoRaw = extraerTextoCanal(msg);
-    if (!textoRaw) return false;
-
-    const parsed = parsearMensajeCanal(textoRaw);
-    const fechaUnix = Number(msg.edit_date || msg.date || Math.floor(Date.now() / 1000));
-
-    await dbRun(
-        `INSERT INTO canal_mensajes_codigo (chat_id, message_id, emails_json, codigo_extraido, enlace_extraido, texto_raw, fecha_unix)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(chat_id, message_id) DO UPDATE SET
-            emails_json = excluded.emails_json,
-            codigo_extraido = COALESCE(excluded.codigo_extraido, canal_mensajes_codigo.codigo_extraido),
-            enlace_extraido = COALESCE(excluded.enlace_extraido, canal_mensajes_codigo.enlace_extraido),
-            texto_raw = excluded.texto_raw,
-            fecha_unix = excluded.fecha_unix`,
-        [chatIdStr, Number(msg.message_id || 0), JSON.stringify(parsed.emails), parsed.codigo, parsed.enlace, parsed.textoLimpio, fechaUnix]
-    );
-    console.log(`[CANAL ${chatIdStr}] msg=${msg.message_id} emails=${parsed.emails.join(',')} code=${parsed.codigo || '-'}`);
-    return true;
-}
-
-async function buscarEnCanalCodigoDB(emailLimpio, opcionKey) {
-    const fila = await dbGet(
-        `SELECT codigo_extraido, enlace_extraido, texto_raw
-         FROM canal_mensajes_codigo
-         WHERE LOWER(emails_json) LIKE ?
-           AND (codigo_extraido IS NOT NULL OR enlace_extraido IS NOT NULL)
-         ORDER BY fecha_unix DESC, id DESC
-         LIMIT 1`,
-        [`%${emailLimpio}%`]
-    ).catch(() => null);
-    if (!fila) return null;
-
-    const texto = String(fila.texto_raw || '').toLowerCase();
-    const matchers = {
-        reset_password: /reset|password|contraseñ/i,
-        new_login_request: /approve|aprobar|solicitud|sign-?in\s*request/i,
-        temp_access: /temporal|travel|household/i,
-        signin_code: /sign-?in|pin|inicio|code|c[oó]digo/i,
-        verification_code: /verific/i
-    };
-    const regex = matchers[opcionKey];
-    if (regex && !regex.test(texto) && !fila.codigo_extraido) return null;
-
-    return { success: true, code: fila.codigo_extraido || null, link: fila.enlace_extraido || null };
-}
-
-// =========================================================================
 // ⚙️ EJECUCIÓN DE CONSULTA DE CÓDIGO (VALIDANDO PERMISOS EN BACKEND)
 // =========================================================================
 async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcionKey, plataformaKey = 'NETFLIX') {
@@ -1742,14 +1641,9 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
         `⏳ <b>Buscando código (${plat.badge})...</b>\n📧 Correo: <code>${email}</code>\n📌 Opción: <b>${etiqueta}</b>`
     );
 
-    let res = esCuentaExterna
+    const res = esCuentaExterna
         ? await buscarEnApiExterna(emailLimpio, opcionKey)
         : await buscarEnGmailConEspera(email, opcionKey, platKey, 16);
-
-    if (!res.success) {
-        const desdeCanal = await buscarEnCanalCodigoDB(emailLimpio, opcionKey);
-        if (desdeCanal) res = desdeCanal;
-    }
     const resultadoLog = res.success ? (res.code || res.link || 'DETECTADO') : 'SIN_RESULTADO';
 
     await dbRun(
@@ -2320,4 +2214,256 @@ async function manejarMensaje(msg) {
 
     if (cmd === '/cuentas') {
         if (usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ Solo el Dueño puede ver todas las cuentas asignadas.');
-        return accionVerCuentas(c
+        return accionVerCuentas(chatId, usuario, partes[1] || '');
+    }
+
+    if (cmd === '/mis_clientes') {
+        if (usuario.rol !== 'SUBADMIN' && usuario.rol !== 'OWNER') return enviarMensaje(chatId, '⛔ No tienes permiso.');
+        return accionVerMisClientes(chatId, usuario);
+    }
+
+    if (cmd === '/mis_correos') {
+        return accionVerMisCorreos(chatId, usuario);
+    }
+
+    const matchEmail = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    if (matchEmail) {
+        const email = matchEmail[0].toLowerCase();
+
+        const acceso = await validarAccesoACorreo(usuario, email);
+        if (!acceso.permitido) {
+            return enviarMensaje(chatId, acceso.motivo + pieFinConversacion(), tecladoVolverMenu());
+        }
+
+        const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
+        let infoVigencia = `\n📺 Plataforma: <b>${plat.badge}</b>`;
+        if (acceso.registro) {
+            const diasTxt = (typeof acceso.diasRestantes === 'number' && !Number.isNaN(acceso.diasRestantes))
+                ? ` (${acceso.diasRestantes} días restantes)`
+                : '';
+            infoVigencia += `\n📅 Vence: <b>${isoADMY(acceso.registro.fecha_vencimiento)}</b>${diasTxt}`;
+        }
+
+        return enviarMensaje(
+            chatId,
+            `📧 Correo autorizado: <code>${email}</code>${infoVigencia}\n\nSelecciona la opción que deseas consultar:`,
+            construirTecladoOpciones(usuario.rol, email, plat.key)
+        );
+    }
+
+    return enviarMensaje(
+        chatId,
+        '✉️ Envía un <b>correo autorizado</b> para consultar tu código o presiona /start para abrir todas las opciones.',
+        tecladoVolverMenu()
+    );
+}
+
+// =========================================================================
+// 🔘 MANEJO DE BOTONES INLINE (CALLBACKS)
+// =========================================================================
+async function manejarCallback(cb) {
+    if (!cb || !cb.data || !cb.message) return;
+
+    const chatId = cb.message.chat.id;
+    const messageId = cb.message.message_id;
+    const fromUser = cb.from || {};
+    const username = normalizarUsername(fromUser.username);
+
+    const usuario = await obtenerUsuarioDB(username, fromUser.id);
+    if (!usuario) {
+        return responderCallback(cb.id, 'Acceso no autorizado.', true);
+    }
+
+    const sesKey = claveSesion(chatId, fromUser.id);
+
+    if (cb.data === 'ganancias|sync') {
+        if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+        const importadas = await sincronizarHistorialDesdeAsignaciones(usuario.username);
+        await responderCallback(cb.id, `Sincronizadas: ${importadas} cuenta(s).`, true);
+        return accionVerGanancias(chatId, messageId);
+    }
+
+    if (cb.data === 'flujo_cancel' || cb.data === 'asig_cancel') {
+        sesionesChat.delete(sesKey);
+        await responderCallback(cb.id, 'Operación cancelada.');
+        return editarMensaje(chatId, messageId, '❌ <b>Operación cancelada.</b>' + pieFinConversacion(), tecladoVolverMenu());
+    }
+
+    if (cb.data.startsWith('menu|')) {
+        const accion = cb.data.split('|')[1];
+        sesionesChat.delete(sesKey);
+
+        if (accion === 'inicio') {
+            await responderCallback(cb.id);
+            const menu = construirMenuPrincipal(usuario);
+            return editarMensaje(chatId, messageId, menu.texto, menu.teclado);
+        }
+        if (accion === 'ganancias') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            await responderCallback(cb.id, 'Calculando por fechas...');
+            return accionVerGanancias(chatId, messageId);
+        }
+        if (accion === 'crear_cliente') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
+            sesionesChat.set(sesKey, { tipo: 'CREAR_CLIENTE' });
+            await responderCallback(cb.id);
+            return editarMensaje(chatId, messageId, '➕ <b>CREAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> del cliente que deseas crear:', tecladoCancelarFlujo());
+        }
+        if (accion === 'crear_subadmin') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            sesionesChat.set(sesKey, { tipo: 'CREAR_SUBADMIN' });
+            await responderCallback(cb.id);
+            return editarMensaje(chatId, messageId, '🛡️ <b>CREAR SEGUNDO ADMINISTRADOR</b>\n\nEnvíame el <b>@usuario</b> del subadmin:', tecladoCancelarFlujo());
+        }
+        if (accion === 'eliminar_usuario') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            sesionesChat.set(sesKey, { tipo: 'ELIMINAR_USUARIO' });
+            await responderCallback(cb.id);
+            return editarMensaje(chatId, messageId, '🚫 <b>DESACTIVAR USUARIO</b>\n\nEnvíame el <b>@usuario</b> que deseas desactivar:', tecladoCancelarFlujo());
+        }
+        if (accion === 'eliminar_cliente') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
+            sesionesChat.set(sesKey, { tipo: 'ELIMINAR_CLIENTE' });
+            await responderCallback(cb.id);
+            return editarMensaje(chatId, messageId, '🚫 <b>DESACTIVAR CLIENTE</b>\n\nEnvíame el <b>@usuario</b> de tu cliente:', tecladoCancelarFlujo());
+        }
+        if (accion === 'asignar') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
+            await responderCallback(cb.id);
+            return iniciarFlujoAsignar(chatId, fromUser, usuario, '', messageId);
+        }
+        if (accion === 'renovar') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            sesionesChat.set(sesKey, { tipo: 'RENOVAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
+            await responderCallback(cb.id);
+            return editarMensaje(chatId, messageId, '🔄 <b>RENOVAR CUENTA</b>\n\nEnvíame el <b>@usuario</b> dueño de la cuenta a renovar:', tecladoCancelarFlujo());
+        }
+        if (accion === 'quitar') {
+            if (usuario.rol !== 'OWNER' && usuario.rol !== 'SUBADMIN') return responderCallback(cb.id, 'Sin permiso.', true);
+            sesionesChat.set(sesKey, { tipo: 'QUITAR', paso: 'ESPERANDO_USUARIO', usuarioObjetivo: null, emails: [] });
+            await responderCallback(cb.id);
+            return editarMensaje(chatId, messageId, '🗑️ <b>QUITAR CORREO</b>\n\nEnvíame el <b>@usuario</b> al que le quitarás el correo:', tecladoCancelarFlujo());
+        }
+        if (accion === 'cuentas') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            await responderCallback(cb.id);
+            return accionVerCuentas(chatId, usuario);
+        }
+        if (accion === 'usuarios') {
+            if (usuario.rol !== 'OWNER') return responderCallback(cb.id, 'Solo Dueño.', true);
+            await responderCallback(cb.id);
+            return accionVerUsuarios(chatId);
+        }
+        if (accion === 'mis_clientes') {
+            await responderCallback(cb.id);
+            return accionVerMisClientes(chatId, usuario);
+        }
+        if (accion === 'mis_correos') {
+            await responderCallback(cb.id);
+            return accionVerMisCorreos(chatId, usuario);
+        }
+    }
+
+    if (cb.data.startsWith('asig_plat|')) {
+        const platKey = normalizarPlataforma(cb.data.split('|')[1]);
+        let sesion = sesionesChat.get(sesKey);
+        if (!sesion || !sesion.emails || !sesion.emails.length) {
+            const extraida = extraerSesionDesdeTextoResumen(cb.message.text || '');
+            if (extraida) sesion = extraida;
+        }
+        if (!sesion || !sesion.emails || !sesion.emails.length) {
+            return responderCallback(cb.id, 'Sesión expirada. Presiona /start.', true);
+        }
+
+        sesion.tipo = 'ASIGNAR';
+        sesion.plataforma = platKey;
+        sesion.paso = 'ESPERANDO_DURACION';
+        sesionesChat.set(sesKey, sesion);
+
+        await responderCallback(cb.id, `Plataforma: ${PLATAFORMAS[platKey].nombre}`);
+        return editarMensaje(
+            chatId,
+            messageId,
+            `✅ Correo: <code>${sesion.emails.join(', ')}</code>\n✅ Usuario: <b>@${sesion.usuarioObjetivo}</b>\n✅ Plataforma: <b>${PLATAFORMAS[platKey].badge}</b>\n\n📅 Escribe la <b>cantidad de días</b> (por ejemplo: <code>30</code>):`,
+            tecladoCancelarFlujo()
+        );
+    }
+
+    if (cb.data === 'asig_confirm') {
+        let sesion = sesionesChat.get(sesKey);
+        if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
+            sesion = extraerSesionDesdeTextoResumen(cb.message.text || '');
+        }
+        if (!sesion || !sesion.emails || !sesion.emails.length || !sesion.usuarioObjetivo || !sesion.plataforma) {
+            return responderCallback(cb.id, 'Datos incompletos. Presiona /start.', true);
+        }
+
+        sesionesChat.delete(sesKey);
+        await responderCallback(cb.id, 'Guardando asignación...');
+        await guardarAsignacionConfirmada(chatId, usuario, sesion, messageId);
+        return;
+    }
+
+    const partesCb = cb.data.split('|');
+    if (partesCb[0] === 'op') {
+        let plataformaKey = 'NETFLIX';
+        let opcionKey = null;
+        let email = null;
+
+        if (partesCb.length >= 4 && PLATAFORMAS[partesCb[1]]) {
+            plataformaKey = partesCb[1];
+            opcionKey = partesCb[2];
+            email = partesCb.slice(3).join('|');
+        } else {
+            opcionKey = partesCb[1];
+            email = partesCb.slice(2).join('|');
+        }
+
+        if (OPCIONES_CORREO[opcionKey] && email) {
+            if (!usuarioPuedeUsarOpcion(usuario.rol, opcionKey)) {
+                return responderCallback(cb.id, '⛔ Opción bloqueada para tu rol.', true);
+            }
+
+            const acceso = await validarAccesoACorreo(usuario, email, plataformaKey);
+            if (!acceso.permitido) {
+                return responderCallback(cb.id, '⛔ Correo no autorizado o vencido.', true);
+            }
+
+            await responderCallback(cb.id, 'Buscando...');
+            await ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcionKey, plataformaKey);
+        }
+    }
+}
+
+// =========================================================================
+// 🔄 INICIO DEL BOT (LONG POLLING)
+// =========================================================================
+async function iniciarPolling() {
+    let offset = 0;
+    console.log(`🤖 OASIS PROSTORE Bot activo. Dueños: ${ALL_OWNERS.map(o => '@' + o).join(', ')}`);
+
+    while (true) {
+        try {
+            const resp = await tgApi('getUpdates', {
+                offset,
+                timeout: 30,
+                allowed_updates: ['message', 'callback_query']
+            });
+
+            const updates = (resp.data && resp.data.ok && Array.isArray(resp.data.result))
+                ? resp.data.result
+                : [];
+
+            for (const upd of updates) {
+                offset = upd.update_id + 1;
+                if (upd.message) await manejarMensaje(upd.message);
+                else if (upd.callback_query) await manejarCallback(upd.callback_query);
+            }
+        } catch (err) {
+            console.error('⚠️ Error polling:', err.message);
+            await new Promise((r) => setTimeout(r, 3000));
+        }
+    }
+}
+
+iniciarPolling();
