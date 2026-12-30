@@ -23,6 +23,17 @@ const OWNER_TELEGRAM_IDS_ENV = (process.env.OWNER_TELEGRAM_IDS || '')
     .map(id => Number(id.trim()))
     .filter(id => Number.isFinite(id) && id > 0);
 
+// 📣 Canales autorizados para lectura en tiempo real (IDs -100... o @username separados por coma)
+const ALLOWED_CHANNELS = (process.env.CHANNEL_CODIGOS_IDS || process.env.CHANNEL_CODIGOS_ID || '')
+    .split(',')
+    .map(c => c.replace(/^@/, '').trim().toLowerCase())
+    .filter(Boolean);
+
+// 🤖 IA opcional para refinamiento de extracción en mensajes del canal
+const AI_API_KEY = (process.env.AI_API_KEY || '').trim();
+const AI_BASE_URL = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
+const AI_MODEL = (process.env.AI_MODEL || 'gpt-4o-mini').trim();
+
 // 📧 Cuentas Gmail / IMAP (principal + secundaria)
 const GMAIL_ACCOUNTS = [
     {
@@ -204,6 +215,39 @@ db.serialize(() => {
             ganancia_usd REAL NOT NULL,
             fecha_iso TEXT NOT NULL,
             creado_en DATETIME DEFAULT (datetime('now', 'localtime'))
+        )
+    `);
+
+    // 📣 Tablas aditivas para lectura y entrega automática desde canal de Telegram
+    db.run(`
+        CREATE TABLE IF NOT EXISTS canal_mensajes_codigo (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL,
+            chat_username TEXT,
+            message_id INTEGER NOT NULL,
+            texto_raw TEXT NOT NULL,
+            emails_json TEXT NOT NULL DEFAULT '[]',
+            codigo_extraido TEXT,
+            enlace_extraido TEXT,
+            fecha_unix INTEGER NOT NULL,
+            creado_en DATETIME DEFAULT (datetime('now', 'localtime')),
+            UNIQUE(chat_id, message_id)
+        )
+    `);
+
+    db.run(`
+        CREATE TABLE IF NOT EXISTS canal_codigos_entregados (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL,
+            message_id INTEGER NOT NULL,
+            email TEXT NOT NULL,
+            codigo TEXT,
+            enlace TEXT,
+            plataforma TEXT NOT NULL DEFAULT 'NETFLIX',
+            entregado_a_telegram_id INTEGER,
+            fecha_unix INTEGER NOT NULL,
+            creado_en DATETIME DEFAULT (datetime('now', 'localtime')),
+            UNIQUE(chat_id, message_id, email, codigo)
         )
     `);
 
@@ -732,6 +776,186 @@ function extraerCodigosNumericos(textoCuerpoPrincipal, longitudPreferida = null)
         if (exactos.length) return exactos;
     }
     return lista;
+}
+
+// =========================================================================
+// 📣 WATCHER DE CANAL DE TELEGRAM EN TIEMPO REAL (ADITIVO)
+// =========================================================================
+function esCanalAutorizado(chat) {
+    if (!chat || chat.type !== 'channel') return false;
+    if (!ALLOWED_CHANNELS.length) return true;
+    const idStr = String(chat.id || '').trim().toLowerCase();
+    const userStr = normalizarUsername(chat.username || '');
+    return ALLOWED_CHANNELS.includes(idStr) || (userStr && ALLOWED_CHANNELS.includes(userStr));
+}
+
+function extraerCodigoCanalLocal(texto) {
+    const limpio = limpiarPieDePaginaSRC(unirDigitosEspaciados(texto || ''));
+    const urls = limpio.match(/https:\/\/[^\s"'<>]+/gi) || [];
+    const link = urls
+        .map(u => enlaceSeguroPlataforma(u.replace(/[)\],.;]+$/, '')))
+        .find(Boolean) || null;
+
+    const etiqueta = limpio.match(
+        /(?:sign-?in\s*code|verification\s*code|access\s*code|c[oó]digo(?:\s+de\s+(?:verificaci[oó]n|inicio|acceso))?|code|pin|otp)[^\d]{0,16}(\d{4,8})\b/i
+    );
+    if (etiqueta) return { code: etiqueta[1], link };
+
+    const codigos = extraerCodigosNumericos(limpio, null);
+    return { code: codigos[0] || null, link };
+}
+
+function llamarIARefinamientoCanal(texto, emails, local) {
+    return new Promise((resolve) => {
+        if (!AI_API_KEY) return resolve(null);
+        try {
+            const urlObj = new URL(`${AI_BASE_URL}/chat/completions`);
+            const payload = JSON.stringify({
+                model: AI_MODEL,
+                temperature: 0,
+                response_format: { type: 'json_object' },
+                messages: [
+                    {
+                        role: 'system',
+                        content: 'Extrae el correo electrónico, código de verificación/acceso y enlace oficial (Netflix/Disney+) de un mensaje de canal. Responde solo JSON: {"emails": string[], "code": string|null, "link": string|null}. Nunca inventes datos.'
+                    },
+                    {
+                        role: 'user',
+                        content: `Emails base: ${emails.join(', ') || 'ninguno'}\nCódigo local: ${local.code || 'ninguno'}\nMensaje:\n${String(texto).slice(0, 2000)}`
+                    }
+                ]
+            });
+
+            const req = https.request(
+                {
+                    hostname: urlObj.hostname,
+                    port: urlObj.port || 443,
+                    path: urlObj.pathname + urlObj.search,
+                    method: 'POST',
+                    headers: {
+                        Authorization: `Bearer ${AI_API_KEY}`,
+                        'Content-Type': 'application/json',
+                        'Content-Length': Buffer.byteLength(payload)
+                    },
+                    timeout: 12000
+                },
+                (res) => {
+                    let raw = '';
+                    res.on('data', c => { raw += c; });
+                    res.on('end', () => {
+                        try {
+                            const parsed = JSON.parse(raw);
+                            const content = parsed?.choices?.[0]?.message?.content;
+                            if (!content) return resolve(null);
+                            const obj = JSON.parse(content);
+                            resolve({
+                                emails: Array.isArray(obj.emails) ? obj.emails.map(e => String(e).trim().toLowerCase()) : [],
+                                code: obj.code ? String(obj.code).trim() : null,
+                                link: obj.link ? enlaceSeguroPlataforma(obj.link) : null
+                            });
+                        } catch (_) {
+                            resolve(null);
+                        }
+                    });
+                }
+            );
+            req.on('error', () => resolve(null));
+            req.on('timeout', () => { req.destroy(); resolve(null); });
+            req.write(payload);
+            req.end();
+        } catch (_) {
+            resolve(null);
+        }
+    });
+}
+
+async function procesarPostCanalEnTiempoReal(post) {
+    if (!post || !esCanalAutorizado(post.chat)) return;
+
+    const texto = String(post.text || post.caption || '').trim();
+    if (!texto) return;
+
+    const emailsBase = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
+    const local = extraerCodigoCanalLocal(texto);
+    const aiRes = await llamarIARefinamientoCanal(texto, emailsBase, local);
+
+    const emails = [...new Set([...emailsBase, ...(aiRes?.emails || [])].filter(e => e.includes('@')))];
+    const codigoFinal = aiRes?.code || local.code || null;
+    const enlaceFinal = aiRes?.link || local.link || null;
+    const chatIdStr = String(post.chat.id);
+    const messageId = Number(post.message_id);
+    const fechaUnix = Number(post.date || Math.floor(Date.now() / 1000));
+
+    await dbRun(
+        `INSERT INTO canal_mensajes_codigo
+            (chat_id, chat_username, message_id, texto_raw, emails_json, codigo_extraido, enlace_extraido, fecha_unix)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_id, message_id) DO UPDATE SET
+            texto_raw = excluded.texto_raw,
+            emails_json = excluded.emails_json,
+            codigo_extraido = COALESCE(excluded.codigo_extraido, canal_mensajes_codigo.codigo_extraido),
+            enlace_extraido = COALESCE(excluded.enlace_extraido, canal_mensajes_codigo.enlace_extraido)`,
+        [chatIdStr, normalizarUsername(post.chat.username || ''), messageId, texto, JSON.stringify(emails), codigoFinal, enlaceFinal, fechaUnix]
+    ).catch(() => {});
+
+    if (!emails.length || (!codigoFinal && !enlaceFinal)) return;
+
+    const plataforma = /disney\+?|disney\s*plus|disneyplus\.com/i.test(texto) ? 'DISNEY' : 'NETFLIX';
+
+    for (const email of emails) {
+        const yaEnviado = await dbGet(
+            `SELECT id FROM canal_codigos_entregados
+             WHERE chat_id = ? AND message_id = ? AND LOWER(email) = ? AND COALESCE(codigo, '') = COALESCE(?, '')
+             LIMIT 1`,
+            [chatIdStr, messageId, email, codigoFinal]
+        );
+        if (yaEnviado) continue;
+
+        const asignaciones = await dbAll(
+            `SELECT ca.asignado_a, ca.plataforma, ca.fecha_vencimiento, u.telegram_id
+             FROM correos_asignados ca
+             LEFT JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a) AND u.activo = 1
+             WHERE LOWER(ca.email) = ? AND ca.estado = 'ACTIVO'`,
+            [email]
+        );
+
+        let entregadoA = null;
+        for (const asig of asignaciones) {
+            if (!asig.telegram_id) continue;
+            const badge = (asig.plataforma || plataforma) === 'DISNEY' ? '🔵 DISNEY+' : '🔴 NETFLIX';
+            let msg =
+                `⚡ <b>CÓDIGO AUTOMÁTICO (${badge}) – ${BOT_USERNAME_DISPLAY}</b>\n` +
+                `📧 Correo: <code>${email}</code>\n`;
+            if (codigoFinal) msg += `🔑 Código: <code>${codigoFinal}</code>\n`;
+            if (enlaceFinal) msg += `🔗 Enlace: ${enlaceFinal}\n`;
+            msg += `📅 Vence: <b>${isoADMY(asig.fecha_vencimiento)}</b>`;
+
+            const resp = await enviarMensaje(asig.telegram_id, msg).catch(() => null);
+            if (resp?.data?.ok) entregadoA = asig.telegram_id;
+        }
+
+        if (!entregadoA) {
+            const aviso =
+                `📣 <b>Código de canal sin Telegram vinculado</b>\n` +
+                `📧 Correo: <code>${email}</code>\n` +
+                (codigoFinal ? `🔑 Código: <code>${codigoFinal}</code>\n` : '') +
+                (enlaceFinal ? `🔗 Enlace: ${enlaceFinal}\n` : '') +
+                `👥 Asignados activos: ${asignaciones.map(a => '@' + a.asignado_a).join(', ') || 'ninguno'}`;
+            await notificarATodosLosDuenos(aviso).catch(() => {});
+        }
+
+        await dbRun(
+            `INSERT OR IGNORE INTO canal_codigos_entregados
+                (chat_id, message_id, email, codigo, enlace, plataforma, entregado_a_telegram_id, fecha_unix)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [chatIdStr, messageId, email, codigoFinal, enlaceFinal, plataforma, entregadoA, fechaUnix]
+        ).catch(() => {});
+
+        await dbRun(
+            `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+            [asignaciones[0]?.asignado_a || 'CHANNEL_AUTO', email, `CHANNEL:${plataforma}`, codigoFinal || enlaceFinal || 'DETECTADO']
+        ).catch(() => {});
+    }
 }
 
 function detectarTipoCorreoNetflix(textoCombinado, enlaces = []) {
@@ -2436,7 +2660,7 @@ async function manejarCallback(cb) {
 }
 
 // =========================================================================
-// 🔄 INICIO DEL BOT (LONG POLLING)
+// 🔄 INICIO DEL BOT (LONG POLLING + CANAL EN TIEMPO REAL)
 // =========================================================================
 async function iniciarPolling() {
     let offset = 0;
@@ -2447,7 +2671,7 @@ async function iniciarPolling() {
             const resp = await tgApi('getUpdates', {
                 offset,
                 timeout: 30,
-                allowed_updates: ['message', 'callback_query']
+                allowed_updates: ['message', 'callback_query', 'channel_post', 'edited_channel_post']
             });
 
             const updates = (resp.data && resp.data.ok && Array.isArray(resp.data.result))
@@ -2456,7 +2680,9 @@ async function iniciarPolling() {
 
             for (const upd of updates) {
                 offset = upd.update_id + 1;
-                if (upd.message) await manejarMensaje(upd.message);
+                if (upd.channel_post) await procesarPostCanalEnTiempoReal(upd.channel_post);
+                else if (upd.edited_channel_post) await procesarPostCanalEnTiempoReal(upd.edited_channel_post);
+                else if (upd.message) await manejarMensaje(upd.message);
                 else if (upd.callback_query) await manejarCallback(upd.callback_query);
             }
         } catch (err) {
