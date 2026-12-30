@@ -990,7 +990,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = '
 }
 
 // =========================================================================
-// 🔐 CONTROL DE USUARIOS, PERMISOS Y CORREOS AUTORIZADOS (BACKEND)
+// 🔐 CONTROL DE USUARIOS, PERMISOS Y CORREOS AUTORIZADOS (POR @USERNAME)
 // =========================================================================
 function normalizarUsername(username) {
     return (username || '').toString().replace(/^@/, '').trim().toLowerCase();
@@ -1146,7 +1146,7 @@ async function validarAccesoACorreo(usuario, email, plataformaPreferida = null) 
 }
 
 // =========================================================================
-// 📡 CANAL inbox #89 🇲🇽 -> PUSH INMEDIATO A DUEÑOS + CLIENTE ASIGNADO
+// 📡 CANAL -> PUSH INMEDIATO A DUEÑOS + CLIENTE ASIGNADO POR @USERNAME
 // =========================================================================
 function extraerTextoDePostCanal(post) {
     if (!post) return '';
@@ -1164,10 +1164,10 @@ function extraerTextoDePostCanal(post) {
     return partes.join('\n').trim();
 }
 
-function copiarMensajeCanal(destinoChatId, messageId, replyMarkup = null) {
+function copiarMensajeCanal(destinoChatId, messageId, replyMarkup = null, fromChannelId = INBOX_CHANNEL_ID) {
     const payload = {
         chat_id: destinoChatId,
-        from_chat_id: INBOX_CHANNEL_ID,
+        from_chat_id: fromChannelId,
         message_id: messageId
     };
     if (replyMarkup) payload.reply_markup = replyMarkup;
@@ -1202,26 +1202,28 @@ async function obtenerDestinosDuenosIds() {
 
 async function obtenerClientesActivosPorCorreo(email) {
     const filas = await dbAll(
-        `SELECT ca.asignado_a, ca.fecha_vencimiento, ca.estado, u.telegram_id
+        `SELECT ca.asignado_a, ca.fecha_vencimiento, ca.estado, u.telegram_id, u.activo AS usuario_activo
          FROM correos_asignados ca
-         LEFT JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a) AND u.activo = 1
+         INNER JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a)
          WHERE LOWER(ca.email) = ?
-           AND ca.estado != 'REVOCADO'`,
+           AND ca.estado != 'REVOCADO'
+           AND u.activo = 1`,
         [String(email || '').trim().toLowerCase()]
     );
 
     const activos = [];
     for (const f of filas) {
         if (calcularDiasRestantes(f.fecha_vencimiento) < 0 || f.estado === 'VENCIDO') continue;
-        if (f.telegram_id) {
-            activos.push({ username: normalizarUsername(f.asignado_a), telegramId: Number(f.telegram_id) });
-        }
+        activos.push({
+            username: normalizarUsername(f.asignado_a),
+            telegramId: f.telegram_id ? Number(f.telegram_id) : null
+        });
     }
     return activos;
 }
 
 async function manejarPostCanalInbox(post) {
-    if (!post || !post.chat || Number(post.chat.id) !== INBOX_CHANNEL_ID) return;
+    if (!post || !post.chat) return;
 
     const texto = extraerTextoDePostCanal(post);
     if (!texto) return;
@@ -1229,7 +1231,8 @@ async function manejarPostCanalInbox(post) {
     const emails = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
     if (!emails.length) return;
 
-    console.log(`📡 [${INBOX_CHANNEL_NAME}] msg_id=${post.message_id} correos=${emails.join(', ')}`);
+    const chatIdCanal = Number(post.chat.id);
+    console.log(`📡 [CANAL ${post.chat.title || chatIdCanal} | id=${chatIdCanal}] msg_id=${post.message_id} correos=${emails.join(', ')}`);
 
     for (const email of emails) {
         await dbRun(
@@ -1238,7 +1241,7 @@ async function manejarPostCanalInbox(post) {
              ON CONFLICT(email, channel_id) DO UPDATE SET
                 message_id = excluded.message_id,
                 actualizado_en = datetime('now', 'localtime')`,
-            [email, INBOX_CHANNEL_ID, post.message_id]
+            [email, chatIdCanal, post.message_id]
         ).catch(() => {});
     }
 
@@ -1248,16 +1251,16 @@ async function manejarPostCanalInbox(post) {
     const duenosIds = await obtenerDestinosDuenosIds();
     for (const ownerId of duenosIds) {
         if (destinosEnviados.has(ownerId)) continue;
-        const r = await copiarMensajeCanal(ownerId, post.message_id).catch(() => null);
+        const r = await copiarMensajeCanal(ownerId, post.message_id, null, chatIdCanal).catch(() => null);
         if (r && r.data && r.data.ok) destinosEnviados.add(ownerId);
     }
 
-    // 2. Reenviar de inmediato a clientes activos asignados a esos correos
+    // 2. Reenviar de inmediato a los clientes activos asignados por @username
     for (const email of emails) {
         const clientes = await obtenerClientesActivosPorCorreo(email);
         for (const cli of clientes) {
-            if (destinosEnviados.has(cli.telegramId)) continue;
-            const r = await copiarMensajeCanal(cli.telegramId, post.message_id).catch(() => null);
+            if (!cli.telegramId || destinosEnviados.has(cli.telegramId)) continue;
+            const r = await copiarMensajeCanal(cli.telegramId, post.message_id, null, chatIdCanal).catch(() => null);
             if (r && r.data && r.data.ok) {
                 destinosEnviados.add(cli.telegramId);
                 await dbRun(
@@ -1767,7 +1770,7 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
 
     const refCanal = await buscarUltimoMensajeCanal(emailLimpio);
     if (refCanal) {
-        const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
+        const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu(), refCanal.channel_id);
         if (copia && copia.data && copia.data.ok) {
             await dbRun(
                 `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
@@ -2383,9 +2386,10 @@ async function manejarMensaje(msg) {
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
 
+        // Si el correo está en el canal, reenviar tal cual y NO mostrar opciones
         const refCanal = await buscarUltimoMensajeCanal(email);
         if (refCanal) {
-            const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
+            const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu(), refCanal.channel_id);
             if (copia && copia.data && copia.data.ok) {
                 await dbRun(
                     `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
