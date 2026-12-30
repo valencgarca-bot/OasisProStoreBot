@@ -211,14 +211,14 @@ db.serialize(() => {
         )
     `);
 
-    // Deduplicación de mensajes entrantes desde el canal inbox #89
+    // Último mensaje tal cual llegó al canal inbox #89 por cada correo
     db.run(`
-        CREATE TABLE IF NOT EXISTS inbox_mensajes_procesados (
+        CREATE TABLE IF NOT EXISTS inbox_mensajes_raw (
+            email TEXT NOT NULL,
             channel_id INTEGER NOT NULL,
             message_id INTEGER NOT NULL,
-            firma_contenido TEXT NOT NULL,
-            procesado_en DATETIME DEFAULT (datetime('now', 'localtime')),
-            PRIMARY KEY (channel_id, message_id)
+            actualizado_en DATETIME DEFAULT (datetime('now', 'localtime')),
+            PRIMARY KEY (email, channel_id)
         )
     `);
 
@@ -779,7 +779,7 @@ function detectarTipoCorreoNetflix(textoCombinado, enlaces = []) {
     }
 
     if (
-        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
+        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|sign\s*in\s*-\s*code|code\s*d['’]identification|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
     ) {
         return 'signin_code';
     }
@@ -1147,7 +1147,7 @@ async function validarAccesoACorreo(usuario, email, plataformaPreferida = null) 
 }
 
 // =========================================================================
-// 📡 SINCRONIZACIÓN EN TIEMPO REAL DEL CANAL: inbox #89 🇲🇽
+// 📡 CANAL inbox #89 🇲🇽 -> GUARDAR Y REENVIAR MENSAJE TAL CUAL
 // =========================================================================
 function extraerTextoDePostCanal(post) {
     if (!post) return '';
@@ -1165,39 +1165,25 @@ function extraerTextoDePostCanal(post) {
     return partes.join('\n').trim();
 }
 
-function extraerCodigosDesdeMensajeCanal(texto) {
-    const unido = unirDigitosEspaciados(limpiarPieDePaginaSRC(texto));
-    const enlaces = extraerEnlacesDeBotones('', unido);
-    const tipoDetectado = detectarTipoCorreoNetflix(unido, enlaces);
-
-    let plataforma = 'NETFLIX';
-    if (/disney\+?|disney\s*plus/i.test(unido)) {
-        plataforma = 'DISNEY';
-    }
-
-    const codigosEtiquetados = [];
-    const etiquetaRegex = /(?:c[oó]digo|code|pin|otp|token|verificaci[oó]n|verification|acceso|login)[^\d\n]{0,25}(\d{4,8})/gi;
-    let m;
-    while ((m = etiquetaRegex.exec(unido)) !== null) {
-        if (!codigosEtiquetados.includes(m[1])) codigosEtiquetados.push(m[1]);
-    }
-
-    const codigosGenerales = extraerCodigosNumericos(unido);
-    const codigos = [...new Set([...codigosEtiquetados, ...codigosGenerales])];
-
-    let opcionKey = tipoDetectado;
-    if (opcionKey === 'unknown') {
-        if (codigos.some(c => c.length === 6)) opcionKey = 'verification_code';
-        else if (codigos.some(c => c.length === 4)) opcionKey = 'signin_code';
-    }
-
-    return {
-        plataforma,
-        tipoDetectado,
-        opcionKey,
-        codigos,
-        enlaces: enlaces.map(e => e.url)
+function copiarMensajeCanal(destinoChatId, messageId, replyMarkup = null) {
+    const payload = {
+        chat_id: destinoChatId,
+        from_chat_id: INBOX_CHANNEL_ID,
+        message_id: messageId
     };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    return tgApi('copyMessage', payload);
+}
+
+async function buscarUltimoMensajeCanal(email) {
+    return dbGet(
+        `SELECT channel_id, message_id
+         FROM inbox_mensajes_raw
+         WHERE LOWER(email) = ?
+         ORDER BY actualizado_en DESC
+         LIMIT 1`,
+        [String(email || '').trim().toLowerCase()]
+    );
 }
 
 async function manejarPostCanalInbox(post) {
@@ -1209,93 +1195,15 @@ async function manejarPostCanalInbox(post) {
     const emails = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
     if (!emails.length) return;
 
-    const firma = `${emails.join(',')}|${unirDigitosEspaciados(texto).slice(0, 240)}`;
-    const yaProcesado = await dbGet(
-        `SELECT firma_contenido FROM inbox_mensajes_procesados WHERE channel_id = ? AND message_id = ?`,
-        [INBOX_CHANNEL_ID, post.message_id]
-    );
-    if (yaProcesado && yaProcesado.firma_contenido === firma) return;
-
-    await dbRun(
-        `INSERT INTO inbox_mensajes_procesados (channel_id, message_id, firma_contenido)
-         VALUES (?, ?, ?)
-         ON CONFLICT(channel_id, message_id) DO UPDATE SET firma_contenido = excluded.firma_contenido`,
-        [INBOX_CHANNEL_ID, post.message_id, firma]
-    );
-
-    const extraido = extraerCodigosDesdeMensajeCanal(texto);
-    if (!extraido.codigos.length && !extraido.enlaces.length) return;
-
-    const plat = PLATAFORMAS[normalizarPlataforma(extraido.plataforma)];
-    const etiquetaOp = (OPCIONES_CORREO[extraido.opcionKey] && OPCIONES_CORREO[extraido.opcionKey].label) || 'Código de verificación';
-
     for (const email of emails) {
-        const asignaciones = await dbAll(
-            `SELECT ca.*, u.telegram_id, u.rol, u.activo AS usuario_activo
-             FROM correos_asignados ca
-             INNER JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a)
-             WHERE LOWER(ca.email) = ?
-               AND ca.estado != 'REVOCADO'
-               AND u.activo = 1`,
-            [email]
-        );
-
-        const clientesVigentes = asignaciones.filter(reg => {
-            const dias = calcularDiasRestantes(reg.fecha_vencimiento);
-            return dias >= 0 && reg.estado !== 'VENCIDO';
-        });
-
-        if (!clientesVigentes.length) {
-            await notificarATodosLosDuenos(
-                `📥 <b>${INBOX_CHANNEL_NAME} (Sin cliente vigente)</b>\n` +
-                `📧 Correo: <code>${email}</code>\n` +
-                `📺 Plataforma: <b>${plat.badge}</b>\n` +
-                (extraido.codigos.length ? `🔑 Código(s): <code>${extraido.codigos.join(' / ')}</code>\n` : '') +
-                (extraido.enlaces.length ? `🔗 Enlace: ${extraido.enlaces[0]}\n` : '') +
-                `ℹ️ No hay asignación activa/vigente para enrutar.`
-            );
-            continue;
-        }
-
-        for (const reg of clientesVigentes) {
-            const regPlatKey = normalizarPlataforma(reg.plataforma || extraido.plataforma);
-            const regPlat = PLATAFORMAS[regPlatKey];
-
-            // Respetar permisos por rol (misma regla que en consultas del bot)
-            if (reg.rol === 'CLIENT' && (extraido.opcionKey === 'reset_password' || extraido.opcionKey === 'verification_code')) {
-                await dbRun(
-                    `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
-                    [reg.asignado_a, email, `INBOX_BLOQUEADO:${regPlatKey}:${extraido.opcionKey}`, extraido.codigos[0] || 'ENLACE']
-                ).catch(() => {});
-                continue;
-            }
-
-            const mensajeCliente =
-                `⚡ <b>Código automático – OASIS PROSTORE</b>\n` +
-                `📡 Canal: <b>${INBOX_CHANNEL_NAME}</b>\n` +
-                `📺 Plataforma: <b>${regPlat.badge}</b>\n` +
-                `📧 Correo: <code>${email}</code>\n` +
-                `📌 Tipo: <b>${etiquetaOp}</b>\n` +
-                (extraido.codigos.length ? `🔑 Código: <code>${extraido.codigos[0]}</code>\n` : '') +
-                (extraido.enlaces.length ? `🔗 Enlace: ${extraido.enlaces[0]}\n` : '') +
-                `📅 Vence: <b>${isoADMY(reg.fecha_vencimiento)}</b>`;
-
-            await dbRun(
-                `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
-                [reg.asignado_a, email, `INBOX:${regPlatKey}:${extraido.opcionKey}`, extraido.codigos[0] || extraido.enlaces[0] || 'DETECTADO']
-            ).catch(() => {});
-
-            if (reg.telegram_id) {
-                await enviarMensaje(reg.telegram_id, mensajeCliente, tecladoVolverMenu()).catch(() => {});
-            } else {
-                await notificarATodosLosDuenos(
-                    `⚠️ <b>Cliente sin Telegram vinculado</b>\n` +
-                    `👤 Usuario: <b>@${reg.asignado_a}</b> (debe enviar /start al bot)\n` +
-                    `📧 Correo: <code>${email}</code>\n` +
-                    (extraido.codigos.length ? `🔑 Código: <code>${extraido.codigos[0]}</code>` : '')
-                );
-            }
-        }
+        await dbRun(
+            `INSERT INTO inbox_mensajes_raw (email, channel_id, message_id, actualizado_en)
+             VALUES (?, ?, ?, datetime('now', 'localtime'))
+             ON CONFLICT(email, channel_id) DO UPDATE SET
+                message_id = excluded.message_id,
+                actualizado_en = datetime('now', 'localtime')`,
+            [email, INBOX_CHANNEL_ID, post.message_id]
+        ).catch(() => {});
     }
 }
 
@@ -1800,6 +1708,27 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
     }
 
     const emailLimpio = email.trim().toLowerCase();
+
+    // 1. Si el correo tiene mensaje en el canal inbox #89, reenviarlo tal cual
+    const refCanal = await buscarUltimoMensajeCanal(emailLimpio);
+    if (refCanal) {
+        const copia = await copiarMensajeCanal(chatId, refCanal.message_id);
+        if (copia && copia.data && copia.data.ok) {
+            await dbRun(
+                `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+                [usuario.username, emailLimpio, `CANAL:${platKey}:${opcionKey}`, `MSG_${refCanal.message_id}`]
+            ).catch(() => {});
+
+            return editarMensaje(
+                chatId,
+                messageId,
+                `✅ <b>Mensaje reenviado (${plat.badge})</b>\n📧 Correo: <code>${emailLimpio}</code>` + pieFinConversacion(),
+                botonReintentar(opcionKey, emailLimpio, platKey)
+            );
+        }
+    }
+
+    // 2. Fallback a API externa o IMAP
     const correosData = await obtenerCorreosExternos();
     const esCuentaExterna = correosData.map.has(emailLimpio);
 
@@ -2405,6 +2334,20 @@ async function manejarMensaje(msg) {
         }
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
+
+        // Si el correo llegó al canal inbox #89, reenviarlo directamente tal cual al cliente
+        const refCanal = await buscarUltimoMensajeCanal(email);
+        if (refCanal) {
+            const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
+            if (copia && copia.data && copia.data.ok) {
+                await dbRun(
+                    `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+                    [usuario.username, email, `CANAL_DIRECTO:${plat.key}`, `MSG_${refCanal.message_id}`]
+                ).catch(() => {});
+                return;
+            }
+        }
+
         let infoVigencia = `\n📺 Plataforma: <b>${plat.badge}</b>`;
         if (acceso.registro) {
             const diasTxt = (typeof acceso.diasRestantes === 'number' && !Number.isNaN(acceso.diasRestantes))
