@@ -1249,24 +1249,41 @@ async function manejarPostCanalInbox(post) {
 
     // 1. Reenviar de inmediato a todos los dueños del sistema
     const duenosIds = await obtenerDestinosDuenosIds();
+    console.log(`👑 Destinos dueños registrados: ${duenosIds.join(', ') || 'NINGUNO'}`);
     for (const ownerId of duenosIds) {
         if (destinosEnviados.has(ownerId)) continue;
-        const r = await copiarMensajeCanal(ownerId, post.message_id, null, chatIdCanal).catch(() => null);
-        if (r && r.data && r.data.ok) destinosEnviados.add(ownerId);
+        const r = await copiarMensajeCanal(ownerId, post.message_id, null, chatIdCanal).catch(err => {
+            console.error(`⚠️ Error copyMessage owner ${ownerId}:`, err.message);
+            return null;
+        });
+        if (r && r.data && r.data.ok) {
+            destinosEnviados.add(ownerId);
+        } else if (r && r.data) {
+            console.error(`⚠️ Telegram rechazó copyMessage a dueño ${ownerId}:`, JSON.stringify(r.data));
+        }
     }
 
     // 2. Reenviar de inmediato a los clientes activos asignados por @username
     for (const email of emails) {
         const clientes = await obtenerClientesActivosPorCorreo(email);
         for (const cli of clientes) {
-            if (!cli.telegramId || destinosEnviados.has(cli.telegramId)) continue;
-            const r = await copiarMensajeCanal(cli.telegramId, post.message_id, null, chatIdCanal).catch(() => null);
+            if (!cli.telegramId) {
+                console.log(`ℹ️ Cliente @${cli.username} aún sin telegram_id (no ha iniciado chat con el bot).`);
+                continue;
+            }
+            if (destinosEnviados.has(cli.telegramId)) continue;
+            const r = await copiarMensajeCanal(cli.telegramId, post.message_id, null, chatIdCanal).catch(err => {
+                console.error(`⚠️ Error copyMessage cliente @${cli.username}:`, err.message);
+                return null;
+            });
             if (r && r.data && r.data.ok) {
                 destinosEnviados.add(cli.telegramId);
                 await dbRun(
                     `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
                     [cli.username, email, 'CANAL_PUSH_AUTO', `MSG_${post.message_id}`]
                 ).catch(() => {});
+            } else if (r && r.data) {
+                console.error(`⚠️ Telegram rechazó copyMessage a @${cli.username}:`, JSON.stringify(r.data));
             }
         }
     }
@@ -2386,7 +2403,6 @@ async function manejarMensaje(msg) {
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
 
-        // Si el correo está en el canal, reenviar tal cual y NO mostrar opciones
         const refCanal = await buscarUltimoMensajeCanal(email);
         if (refCanal) {
             const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu(), refCanal.channel_id);
