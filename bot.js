@@ -211,7 +211,6 @@ db.serialize(() => {
         )
     `);
 
-    // Último mensaje tal cual llegó al canal inbox #89 por cada correo
     db.run(`
         CREATE TABLE IF NOT EXISTS inbox_mensajes_raw (
             email TEXT NOT NULL,
@@ -1147,7 +1146,7 @@ async function validarAccesoACorreo(usuario, email, plataformaPreferida = null) 
 }
 
 // =========================================================================
-// 📡 CANAL inbox #89 🇲🇽 -> GUARDAR Y REENVIAR MENSAJE TAL CUAL
+// 📡 CANAL inbox #89 🇲🇽 -> PUSH INMEDIATO A DUEÑOS + CLIENTE ASIGNADO
 // =========================================================================
 function extraerTextoDePostCanal(post) {
     if (!post) return '';
@@ -1186,6 +1185,41 @@ async function buscarUltimoMensajeCanal(email) {
     );
 }
 
+async function obtenerDestinosDuenosIds() {
+    const filas = await dbAll(`
+        SELECT DISTINCT telegram_id FROM (
+            SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND activo = 1 AND telegram_id IS NOT NULL
+            UNION
+            SELECT telegram_id FROM owner_ids WHERE telegram_id IS NOT NULL
+        )
+    `);
+    const ids = new Set(OWNER_TELEGRAM_IDS_ENV);
+    for (const f of filas) {
+        if (f && f.telegram_id) ids.add(Number(f.telegram_id));
+    }
+    return [...ids];
+}
+
+async function obtenerClientesActivosPorCorreo(email) {
+    const filas = await dbAll(
+        `SELECT ca.asignado_a, ca.fecha_vencimiento, ca.estado, u.telegram_id
+         FROM correos_asignados ca
+         LEFT JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a) AND u.activo = 1
+         WHERE LOWER(ca.email) = ?
+           AND ca.estado != 'REVOCADO'`,
+        [String(email || '').trim().toLowerCase()]
+    );
+
+    const activos = [];
+    for (const f of filas) {
+        if (calcularDiasRestantes(f.fecha_vencimiento) < 0 || f.estado === 'VENCIDO') continue;
+        if (f.telegram_id) {
+            activos.push({ username: normalizarUsername(f.asignado_a), telegramId: Number(f.telegram_id) });
+        }
+    }
+    return activos;
+}
+
 async function manejarPostCanalInbox(post) {
     if (!post || !post.chat || Number(post.chat.id) !== INBOX_CHANNEL_ID) return;
 
@@ -1206,6 +1240,32 @@ async function manejarPostCanalInbox(post) {
                 actualizado_en = datetime('now', 'localtime')`,
             [email, INBOX_CHANNEL_ID, post.message_id]
         ).catch(() => {});
+    }
+
+    const destinosEnviados = new Set();
+
+    // 1. Reenviar de inmediato a todos los dueños del sistema
+    const duenosIds = await obtenerDestinosDuenosIds();
+    for (const ownerId of duenosIds) {
+        if (destinosEnviados.has(ownerId)) continue;
+        const r = await copiarMensajeCanal(ownerId, post.message_id).catch(() => null);
+        if (r && r.data && r.data.ok) destinosEnviados.add(ownerId);
+    }
+
+    // 2. Reenviar de inmediato a clientes activos asignados a esos correos
+    for (const email of emails) {
+        const clientes = await obtenerClientesActivosPorCorreo(email);
+        for (const cli of clientes) {
+            if (destinosEnviados.has(cli.telegramId)) continue;
+            const r = await copiarMensajeCanal(cli.telegramId, post.message_id).catch(() => null);
+            if (r && r.data && r.data.ok) {
+                destinosEnviados.add(cli.telegramId);
+                await dbRun(
+                    `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+                    [cli.username, email, 'CANAL_PUSH_AUTO', `MSG_${post.message_id}`]
+                ).catch(() => {});
+            }
+        }
     }
 }
 
@@ -1626,15 +1686,9 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId 
 // 🔔 SISTEMA AUTOMÁTICO DE ALERTAS DE RENOVACIÓN
 // =========================================================================
 async function notificarATodosLosDuenos(mensaje) {
-    const duenos = await dbAll(`
-        SELECT DISTINCT telegram_id FROM (
-            SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND telegram_id IS NOT NULL
-            UNION
-            SELECT telegram_id FROM owner_ids WHERE telegram_id IS NOT NULL
-        )
-    `);
-    for (const d of duenos) {
-        await enviarMensaje(d.telegram_id, mensaje).catch(() => {});
+    const duenosIds = await obtenerDestinosDuenosIds();
+    for (const ownerId of duenosIds) {
+        await enviarMensaje(ownerId, mensaje).catch(() => {});
     }
 }
 
@@ -1711,7 +1765,6 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
 
     const emailLimpio = email.trim().toLowerCase();
 
-    // 1. Si el correo tiene mensaje en el canal inbox #89, reenviarlo tal cual
     const refCanal = await buscarUltimoMensajeCanal(emailLimpio);
     if (refCanal) {
         const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
@@ -1720,16 +1773,10 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
                 `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
                 [usuario.username, emailLimpio, `CANAL:${platKey}:${opcionKey}`, `MSG_${refCanal.message_id}`]
             ).catch(() => {});
-
-            return editarMensaje(
-                chatId,
-                messageId,
-                `✅ <b>Mensaje reenviado (${plat.badge})</b>\n📧 Correo: <code>${emailLimpio}</code>`
-            );
+            return editarMensaje(chatId, messageId, `✅ <b>Mensaje reenviado (${plat.badge})</b>\n📧 Correo: <code>${emailLimpio}</code>`);
         }
     }
 
-    // 2. Fallback a API externa o IMAP
     const correosData = await obtenerCorreosExternos();
     const esCuentaExterna = correosData.map.has(emailLimpio);
 
@@ -2336,7 +2383,6 @@ async function manejarMensaje(msg) {
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
 
-        // Si el correo está en el canal inbox #89, reenviarlo tal cual y NO mostrar opciones
         const refCanal = await buscarUltimoMensajeCanal(email);
         if (refCanal) {
             const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu());
@@ -2553,6 +2599,7 @@ async function manejarCallback(cb) {
 // =========================================================================
 async function iniciarPolling() {
     let offset = 0;
+    await tgApi('deleteWebhook', { drop_pending_updates: false }).catch(() => {});
     console.log(`🤖 OASIS PROSTORE Bot activo. Dueños: ${ALL_OWNERS.map(o => '@' + o).join(', ')}`);
     console.log(`📡 Escuchando canal en tiempo real: ${INBOX_CHANNEL_NAME} (${INBOX_CHANNEL_ID})`);
 
