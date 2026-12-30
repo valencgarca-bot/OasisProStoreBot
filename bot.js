@@ -11,6 +11,10 @@ const path = require('path');
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8NuI46rdSRdEOIMWnuzkU';
 const BOT_USERNAME_DISPLAY = process.env.BOT_USERNAME_DISPLAY || '@OasisProStoreBot';
 
+// 📡 Canal de entrada en tiempo real (inbox #89 🇲🇽)
+const INBOX_CHANNEL_ID = Number(process.env.INBOX_CHANNEL_ID || -1005675121534);
+const INBOX_CHANNEL_NAME = process.env.INBOX_CHANNEL_NAME || 'inbox #89 🇲🇽';
+
 const OWNERS_DEFAULT = ['mxndtjj', 'netflixaccesocomplemx', 'oasisprostore'];
 const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || '')
     .split(',')
@@ -204,6 +208,17 @@ db.serialize(() => {
             ganancia_usd REAL NOT NULL,
             fecha_iso TEXT NOT NULL,
             creado_en DATETIME DEFAULT (datetime('now', 'localtime'))
+        )
+    `);
+
+    // Deduplicación de mensajes entrantes desde el canal inbox #89
+    db.run(`
+        CREATE TABLE IF NOT EXISTS inbox_mensajes_procesados (
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            firma_contenido TEXT NOT NULL,
+            procesado_en DATETIME DEFAULT (datetime('now', 'localtime')),
+            PRIMARY KEY (channel_id, message_id)
         )
     `);
 
@@ -1132,6 +1147,159 @@ async function validarAccesoACorreo(usuario, email, plataformaPreferida = null) 
 }
 
 // =========================================================================
+// 📡 SINCRONIZACIÓN EN TIEMPO REAL DEL CANAL: inbox #89 🇲🇽
+// =========================================================================
+function extraerTextoDePostCanal(post) {
+    if (!post) return '';
+    const partes = [];
+    if (post.text) partes.push(post.text);
+    if (post.caption) partes.push(post.caption);
+    if (post.reply_markup && Array.isArray(post.reply_markup.inline_keyboard)) {
+        for (const fila of post.reply_markup.inline_keyboard) {
+            for (const btn of fila) {
+                if (btn.url) partes.push(btn.url);
+                if (btn.text) partes.push(btn.text);
+            }
+        }
+    }
+    return partes.join('\n').trim();
+}
+
+function extraerCodigosDesdeMensajeCanal(texto) {
+    const unido = unirDigitosEspaciados(limpiarPieDePaginaSRC(texto));
+    const enlaces = extraerEnlacesDeBotones('', unido);
+    const tipoDetectado = detectarTipoCorreoNetflix(unido, enlaces);
+
+    let plataforma = 'NETFLIX';
+    if (/disney\+?|disney\s*plus/i.test(unido)) {
+        plataforma = 'DISNEY';
+    }
+
+    const codigosEtiquetados = [];
+    const etiquetaRegex = /(?:c[oó]digo|code|pin|otp|token|verificaci[oó]n|verification|acceso|login)[^\d\n]{0,25}(\d{4,8})/gi;
+    let m;
+    while ((m = etiquetaRegex.exec(unido)) !== null) {
+        if (!codigosEtiquetados.includes(m[1])) codigosEtiquetados.push(m[1]);
+    }
+
+    const codigosGenerales = extraerCodigosNumericos(unido);
+    const codigos = [...new Set([...codigosEtiquetados, ...codigosGenerales])];
+
+    let opcionKey = tipoDetectado;
+    if (opcionKey === 'unknown') {
+        if (codigos.some(c => c.length === 6)) opcionKey = 'verification_code';
+        else if (codigos.some(c => c.length === 4)) opcionKey = 'signin_code';
+    }
+
+    return {
+        plataforma,
+        tipoDetectado,
+        opcionKey,
+        codigos,
+        enlaces: enlaces.map(e => e.url)
+    };
+}
+
+async function manejarPostCanalInbox(post) {
+    if (!post || !post.chat || Number(post.chat.id) !== INBOX_CHANNEL_ID) return;
+
+    const texto = extraerTextoDePostCanal(post);
+    if (!texto) return;
+
+    const emails = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
+    if (!emails.length) return;
+
+    const firma = `${emails.join(',')}|${unirDigitosEspaciados(texto).slice(0, 240)}`;
+    const yaProcesado = await dbGet(
+        `SELECT firma_contenido FROM inbox_mensajes_procesados WHERE channel_id = ? AND message_id = ?`,
+        [INBOX_CHANNEL_ID, post.message_id]
+    );
+    if (yaProcesado && yaProcesado.firma_contenido === firma) return;
+
+    await dbRun(
+        `INSERT INTO inbox_mensajes_procesados (channel_id, message_id, firma_contenido)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel_id, message_id) DO UPDATE SET firma_contenido = excluded.firma_contenido`,
+        [INBOX_CHANNEL_ID, post.message_id, firma]
+    );
+
+    const extraido = extraerCodigosDesdeMensajeCanal(texto);
+    if (!extraido.codigos.length && !extraido.enlaces.length) return;
+
+    const plat = PLATAFORMAS[normalizarPlataforma(extraido.plataforma)];
+    const etiquetaOp = (OPCIONES_CORREO[extraido.opcionKey] && OPCIONES_CORREO[extraido.opcionKey].label) || 'Código de verificación';
+
+    for (const email of emails) {
+        const asignaciones = await dbAll(
+            `SELECT ca.*, u.telegram_id, u.rol, u.activo AS usuario_activo
+             FROM correos_asignados ca
+             INNER JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a)
+             WHERE LOWER(ca.email) = ?
+               AND ca.estado != 'REVOCADO'
+               AND u.activo = 1`,
+            [email]
+        );
+
+        const clientesVigentes = asignaciones.filter(reg => {
+            const dias = calcularDiasRestantes(reg.fecha_vencimiento);
+            return dias >= 0 && reg.estado !== 'VENCIDO';
+        });
+
+        if (!clientesVigentes.length) {
+            await notificarATodosLosDuenos(
+                `📥 <b>${INBOX_CHANNEL_NAME} (Sin cliente vigente)</b>\n` +
+                `📧 Correo: <code>${email}</code>\n` +
+                `📺 Plataforma: <b>${plat.badge}</b>\n` +
+                (extraido.codigos.length ? `🔑 Código(s): <code>${extraido.codigos.join(' / ')}</code>\n` : '') +
+                (extraido.enlaces.length ? `🔗 Enlace: ${extraido.enlaces[0]}\n` : '') +
+                `ℹ️ No hay asignación activa/vigente para enrutar.`
+            );
+            continue;
+        }
+
+        for (const reg of clientesVigentes) {
+            const regPlatKey = normalizarPlataforma(reg.plataforma || extraido.plataforma);
+            const regPlat = PLATAFORMAS[regPlatKey];
+
+            // Respetar permisos por rol (misma regla que en consultas del bot)
+            if (reg.rol === 'CLIENT' && (extraido.opcionKey === 'reset_password' || extraido.opcionKey === 'verification_code')) {
+                await dbRun(
+                    `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+                    [reg.asignado_a, email, `INBOX_BLOQUEADO:${regPlatKey}:${extraido.opcionKey}`, extraido.codigos[0] || 'ENLACE']
+                ).catch(() => {});
+                continue;
+            }
+
+            const mensajeCliente =
+                `⚡ <b>Código automático – OASIS PROSTORE</b>\n` +
+                `📡 Canal: <b>${INBOX_CHANNEL_NAME}</b>\n` +
+                `📺 Plataforma: <b>${regPlat.badge}</b>\n` +
+                `📧 Correo: <code>${email}</code>\n` +
+                `📌 Tipo: <b>${etiquetaOp}</b>\n` +
+                (extraido.codigos.length ? `🔑 Código: <code>${extraido.codigos[0]}</code>\n` : '') +
+                (extraido.enlaces.length ? `🔗 Enlace: ${extraido.enlaces[0]}\n` : '') +
+                `📅 Vence: <b>${isoADMY(reg.fecha_vencimiento)}</b>`;
+
+            await dbRun(
+                `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
+                [reg.asignado_a, email, `INBOX:${regPlatKey}:${extraido.opcionKey}`, extraido.codigos[0] || extraido.enlaces[0] || 'DETECTADO']
+            ).catch(() => {});
+
+            if (reg.telegram_id) {
+                await enviarMensaje(reg.telegram_id, mensajeCliente, tecladoVolverMenu()).catch(() => {});
+            } else {
+                await notificarATodosLosDuenos(
+                    `⚠️ <b>Cliente sin Telegram vinculado</b>\n` +
+                    `👤 Usuario: <b>@${reg.asignado_a}</b> (debe enviar /start al bot)\n` +
+                    `📧 Correo: <code>${email}</code>\n` +
+                    (extraido.codigos.length ? `🔑 Código: <code>${extraido.codigos[0]}</code>` : '')
+                );
+            }
+        }
+    }
+}
+
+// =========================================================================
 // 🤖 TELEGRAM BOT API
 // =========================================================================
 function tgApi(method, bodyObj = null) {
@@ -1226,7 +1394,8 @@ function construirMenuPrincipal(usuario) {
             texto:
                 `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
                 `Bienvenido, <b>@${usuario.username}</b>\n` +
-                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
+                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n` +
+                `📡 Canal sync: <b>${INBOX_CHANNEL_NAME}</b>\n\n` +
                 `Selecciona una opción o envía directamente un <b>correo</b>:`,
             teclado: {
                 inline_keyboard: [
@@ -2436,18 +2605,19 @@ async function manejarCallback(cb) {
 }
 
 // =========================================================================
-// 🔄 INICIO DEL BOT (LONG POLLING)
+// 🔄 INICIO DEL BOT (LONG POLLING + CANAL EN TIEMPO REAL)
 // =========================================================================
 async function iniciarPolling() {
     let offset = 0;
     console.log(`🤖 OASIS PROSTORE Bot activo. Dueños: ${ALL_OWNERS.map(o => '@' + o).join(', ')}`);
+    console.log(`📡 Escuchando canal en tiempo real: ${INBOX_CHANNEL_NAME} (${INBOX_CHANNEL_ID})`);
 
     while (true) {
         try {
             const resp = await tgApi('getUpdates', {
                 offset,
                 timeout: 30,
-                allowed_updates: ['message', 'callback_query']
+                allowed_updates: ['message', 'callback_query', 'channel_post', 'edited_channel_post']
             });
 
             const updates = (resp.data && resp.data.ok && Array.isArray(resp.data.result))
@@ -2458,6 +2628,8 @@ async function iniciarPolling() {
                 offset = upd.update_id + 1;
                 if (upd.message) await manejarMensaje(upd.message);
                 else if (upd.callback_query) await manejarCallback(upd.callback_query);
+                else if (upd.channel_post) await manejarPostCanalInbox(upd.channel_post);
+                else if (upd.edited_channel_post) await manejarPostCanalInbox(upd.edited_channel_post);
             }
         } catch (err) {
             console.error('⚠️ Error polling:', err.message);
