@@ -11,10 +11,6 @@ const path = require('path');
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9123945085:AAGnaHW6GUUG5o8NuI46rdSRdEOIMWnuzkU';
 const BOT_USERNAME_DISPLAY = process.env.BOT_USERNAME_DISPLAY || '@OasisProStoreBot';
 
-// 📡 Canal de entrada en tiempo real (inbox #89 🇲🇽)
-const INBOX_CHANNEL_ID = Number(process.env.INBOX_CHANNEL_ID || -1005675121534);
-const INBOX_CHANNEL_NAME = process.env.INBOX_CHANNEL_NAME || 'inbox #89 🇲🇽';
-
 const OWNERS_DEFAULT = ['mxndtjj', 'netflixaccesocomplemx', 'oasisprostore'];
 const EXTRA_OWNERS = (process.env.EXTRA_OWNERS || '')
     .split(',')
@@ -83,6 +79,19 @@ function normalizarPlataforma(valor) {
 function fmtUSD(num) {
     return `$${Number(num || 0).toFixed(2)} USD`;
 }
+
+// =========================================================================
+// 🛡️ MANEJO GLOBAL DE ERRORES Y SEÑALES
+// =========================================================================
+let pollingActivo = true;
+
+process.on('unhandledRejection', (reason) => {
+    console.error('⚠️ unhandledRejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+    console.error('❌ uncaughtException:', err);
+});
 
 // =========================================================================
 // 💾 BASE DE DATOS SQLITE (SEGURA CON O SIN DISCO EN RENDER)
@@ -208,16 +217,6 @@ db.serialize(() => {
             ganancia_usd REAL NOT NULL,
             fecha_iso TEXT NOT NULL,
             creado_en DATETIME DEFAULT (datetime('now', 'localtime'))
-        )
-    `);
-
-    db.run(`
-        CREATE TABLE IF NOT EXISTS inbox_mensajes_raw (
-            email TEXT NOT NULL,
-            channel_id INTEGER NOT NULL,
-            message_id INTEGER NOT NULL,
-            actualizado_en DATETIME DEFAULT (datetime('now', 'localtime')),
-            PRIMARY KEY (email, channel_id)
         )
     `);
 
@@ -778,7 +777,7 @@ function detectarTipoCorreoNetflix(textoCombinado, enlaces = []) {
     }
 
     if (
-        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|sign\s*in\s*-\s*code|code\s*d['’]identification|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
+        /(c[oó]digo\s*de\s*inicio\s*de\s*sesi[oó]n|sign-?in\s*code|c[oó]digo\s*de\s*acesso|code\s*de\s*connexion|رمز\s*تسجيل\s*الدخول)/i.test(t)
     ) {
         return 'signin_code';
     }
@@ -990,7 +989,7 @@ async function buscarEnGmailConEspera(correoCuenta, opcionKey, plataformaKey = '
 }
 
 // =========================================================================
-// 🔐 CONTROL DE USUARIOS, PERMISOS Y CORREOS AUTORIZADOS (POR @USERNAME)
+// 🔐 CONTROL DE USUARIOS, PERMISOS Y CORREOS AUTORIZADOS (BACKEND)
 // =========================================================================
 function normalizarUsername(username) {
     return (username || '').toString().replace(/^@/, '').trim().toLowerCase();
@@ -1146,153 +1145,9 @@ async function validarAccesoACorreo(usuario, email, plataformaPreferida = null) 
 }
 
 // =========================================================================
-// 📡 CANAL -> PUSH INMEDIATO A DUEÑOS + CLIENTE ASIGNADO POR @USERNAME
-// =========================================================================
-function extraerTextoDePostCanal(post) {
-    if (!post) return '';
-    const partes = [];
-    if (post.text) partes.push(post.text);
-    if (post.caption) partes.push(post.caption);
-    if (post.reply_markup && Array.isArray(post.reply_markup.inline_keyboard)) {
-        for (const fila of post.reply_markup.inline_keyboard) {
-            for (const btn of fila) {
-                if (btn.url) partes.push(btn.url);
-                if (btn.text) partes.push(btn.text);
-            }
-        }
-    }
-    return partes.join('\n').trim();
-}
-
-function copiarMensajeCanal(destinoChatId, messageId, replyMarkup = null, fromChannelId = INBOX_CHANNEL_ID) {
-    const payload = {
-        chat_id: destinoChatId,
-        from_chat_id: fromChannelId,
-        message_id: messageId
-    };
-    if (replyMarkup) payload.reply_markup = replyMarkup;
-    return tgApi('copyMessage', payload);
-}
-
-async function buscarUltimoMensajeCanal(email) {
-    return dbGet(
-        `SELECT channel_id, message_id
-         FROM inbox_mensajes_raw
-         WHERE LOWER(email) = ?
-         ORDER BY actualizado_en DESC
-         LIMIT 1`,
-        [String(email || '').trim().toLowerCase()]
-    );
-}
-
-async function obtenerDestinosDuenosIds() {
-    const filas = await dbAll(`
-        SELECT DISTINCT telegram_id FROM (
-            SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND activo = 1 AND telegram_id IS NOT NULL
-            UNION
-            SELECT telegram_id FROM owner_ids WHERE telegram_id IS NOT NULL
-        )
-    `);
-    const ids = new Set(OWNER_TELEGRAM_IDS_ENV);
-    for (const f of filas) {
-        if (f && f.telegram_id) ids.add(Number(f.telegram_id));
-    }
-    return [...ids];
-}
-
-async function obtenerClientesActivosPorCorreo(email) {
-    const filas = await dbAll(
-        `SELECT ca.asignado_a, ca.fecha_vencimiento, ca.estado, u.telegram_id, u.activo AS usuario_activo
-         FROM correos_asignados ca
-         INNER JOIN usuarios u ON LOWER(u.username) = LOWER(ca.asignado_a)
-         WHERE LOWER(ca.email) = ?
-           AND ca.estado != 'REVOCADO'
-           AND u.activo = 1`,
-        [String(email || '').trim().toLowerCase()]
-    );
-
-    const activos = [];
-    for (const f of filas) {
-        if (calcularDiasRestantes(f.fecha_vencimiento) < 0 || f.estado === 'VENCIDO') continue;
-        activos.push({
-            username: normalizarUsername(f.asignado_a),
-            telegramId: f.telegram_id ? Number(f.telegram_id) : null
-        });
-    }
-    return activos;
-}
-
-async function manejarPostCanalInbox(post) {
-    if (!post || !post.chat) return;
-
-    const texto = extraerTextoDePostCanal(post);
-    if (!texto) return;
-
-    const emails = [...new Set((texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []).map(e => e.toLowerCase()))];
-    if (!emails.length) return;
-
-    const chatIdCanal = Number(post.chat.id);
-    console.log(`📡 [CANAL ${post.chat.title || chatIdCanal} | id=${chatIdCanal}] msg_id=${post.message_id} correos=${emails.join(', ')}`);
-
-    for (const email of emails) {
-        await dbRun(
-            `INSERT INTO inbox_mensajes_raw (email, channel_id, message_id, actualizado_en)
-             VALUES (?, ?, ?, datetime('now', 'localtime'))
-             ON CONFLICT(email, channel_id) DO UPDATE SET
-                message_id = excluded.message_id,
-                actualizado_en = datetime('now', 'localtime')`,
-            [email, chatIdCanal, post.message_id]
-        ).catch(() => {});
-    }
-
-    const destinosEnviados = new Set();
-
-    // 1. Reenviar de inmediato a todos los dueños del sistema
-    const duenosIds = await obtenerDestinosDuenosIds();
-    console.log(`👑 Destinos dueños registrados: ${duenosIds.join(', ') || 'NINGUNO'}`);
-    for (const ownerId of duenosIds) {
-        if (destinosEnviados.has(ownerId)) continue;
-        const r = await copiarMensajeCanal(ownerId, post.message_id, null, chatIdCanal).catch(err => {
-            console.error(`⚠️ Error copyMessage owner ${ownerId}:`, err.message);
-            return null;
-        });
-        if (r && r.data && r.data.ok) {
-            destinosEnviados.add(ownerId);
-        } else if (r && r.data) {
-            console.error(`⚠️ Telegram rechazó copyMessage a dueño ${ownerId}:`, JSON.stringify(r.data));
-        }
-    }
-
-    // 2. Reenviar de inmediato a los clientes activos asignados por @username
-    for (const email of emails) {
-        const clientes = await obtenerClientesActivosPorCorreo(email);
-        for (const cli of clientes) {
-            if (!cli.telegramId) {
-                console.log(`ℹ️ Cliente @${cli.username} aún sin telegram_id (no ha iniciado chat con el bot).`);
-                continue;
-            }
-            if (destinosEnviados.has(cli.telegramId)) continue;
-            const r = await copiarMensajeCanal(cli.telegramId, post.message_id, null, chatIdCanal).catch(err => {
-                console.error(`⚠️ Error copyMessage cliente @${cli.username}:`, err.message);
-                return null;
-            });
-            if (r && r.data && r.data.ok) {
-                destinosEnviados.add(cli.telegramId);
-                await dbRun(
-                    `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
-                    [cli.username, email, 'CANAL_PUSH_AUTO', `MSG_${post.message_id}`]
-                ).catch(() => {});
-            } else if (r && r.data) {
-                console.error(`⚠️ Telegram rechazó copyMessage a @${cli.username}:`, JSON.stringify(r.data));
-            }
-        }
-    }
-}
-
-// =========================================================================
 // 🤖 TELEGRAM BOT API
 // =========================================================================
-function tgApi(method, bodyObj = null) {
+function tgApi(method, bodyObj = null, timeoutMs = 70000) {
     return new Promise((resolve, reject) => {
         const payload = bodyObj ? JSON.stringify(bodyObj) : null;
         const req = https.request(
@@ -1305,24 +1160,26 @@ function tgApi(method, bodyObj = null) {
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(payload)
                 } : {},
-                timeout: 70000
+                timeout: timeoutMs
             },
             (res) => {
                 let raw = '';
                 res.on('data', (chunk) => { raw += chunk; });
                 res.on('end', () => {
+                    let data = null;
                     try {
-                        resolve({ statusCode: res.statusCode, data: JSON.parse(raw) });
+                        data = JSON.parse(raw);
                     } catch (_) {
-                        resolve({ statusCode: res.statusCode, data: null });
+                        data = null;
                     }
+                    resolve({ statusCode: res.statusCode, data, raw });
                 });
             }
         );
         req.on('error', reject);
         req.on('timeout', () => {
             req.destroy();
-            reject(new Error('Timeout Telegram API'));
+            reject(new Error(`Timeout Telegram API (${method})`));
         });
         if (payload) req.write(payload);
         req.end();
@@ -1332,7 +1189,7 @@ function tgApi(method, bodyObj = null) {
 function enviarMensaje(chatId, text, replyMarkup = null) {
     const payload = { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true };
     if (replyMarkup) payload.reply_markup = replyMarkup;
-    return tgApi('sendMessage', payload);
+    return tgApi('sendMessage', payload, 25000);
 }
 
 async function enviarMensajeLargo(chatId, encabezado, lineas, pie = '', replyMarkupFinal = null) {
@@ -1364,7 +1221,7 @@ async function enviarMensajeLargo(chatId, encabezado, lineas, pie = '', replyMar
 function editarMensaje(chatId, messageId, text, replyMarkup = null) {
     const payload = { chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML', disable_web_page_preview: true };
     if (replyMarkup) payload.reply_markup = replyMarkup;
-    return tgApi('editMessageText', payload);
+    return tgApi('editMessageText', payload, 25000);
 }
 
 function responderCallback(callbackQueryId, text = '', showAlert = false) {
@@ -1372,7 +1229,7 @@ function responderCallback(callbackQueryId, text = '', showAlert = false) {
         callback_query_id: callbackQueryId,
         text,
         show_alert: showAlert
-    });
+    }, 15000);
 }
 
 // =========================================================================
@@ -1384,8 +1241,7 @@ function construirMenuPrincipal(usuario) {
             texto:
                 `👑 <b>PANEL DE DUEÑO – OASIS PROSTORE</b>\n` +
                 `Bienvenido, <b>@${usuario.username}</b>\n` +
-                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n` +
-                `📡 Canal sync: <b>${INBOX_CHANNEL_NAME}</b>\n\n` +
+                `📺 Plataformas: <b>🔴 Netflix</b> • <b>🔵 Disney+</b>\n\n` +
                 `Selecciona una opción o envía directamente un <b>correo</b>:`,
             teclado: {
                 inline_keyboard: [
@@ -1706,9 +1562,15 @@ async function guardarAsignacionConfirmada(chatId, usuario, sesion, editarMsgId 
 // 🔔 SISTEMA AUTOMÁTICO DE ALERTAS DE RENOVACIÓN
 // =========================================================================
 async function notificarATodosLosDuenos(mensaje) {
-    const duenosIds = await obtenerDestinosDuenosIds();
-    for (const ownerId of duenosIds) {
-        await enviarMensaje(ownerId, mensaje).catch(() => {});
+    const duenos = await dbAll(`
+        SELECT DISTINCT telegram_id FROM (
+            SELECT telegram_id FROM usuarios WHERE rol = 'OWNER' AND telegram_id IS NOT NULL
+            UNION
+            SELECT telegram_id FROM owner_ids WHERE telegram_id IS NOT NULL
+        )
+    `);
+    for (const d of duenos) {
+        await enviarMensaje(d.telegram_id, mensaje).catch(() => {});
     }
 }
 
@@ -1784,19 +1646,6 @@ async function ejecutarConsultaBackend(chatId, messageId, fromUser, email, opcio
     }
 
     const emailLimpio = email.trim().toLowerCase();
-
-    const refCanal = await buscarUltimoMensajeCanal(emailLimpio);
-    if (refCanal) {
-        const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu(), refCanal.channel_id);
-        if (copia && copia.data && copia.data.ok) {
-            await dbRun(
-                `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
-                [usuario.username, emailLimpio, `CANAL:${platKey}:${opcionKey}`, `MSG_${refCanal.message_id}`]
-            ).catch(() => {});
-            return editarMensaje(chatId, messageId, `✅ <b>Mensaje reenviado (${plat.badge})</b>\n📧 Correo: <code>${emailLimpio}</code>`);
-        }
-    }
-
     const correosData = await obtenerCorreosExternos();
     const esCuentaExterna = correosData.map.has(emailLimpio);
 
@@ -2402,19 +2251,6 @@ async function manejarMensaje(msg) {
         }
 
         const plat = PLATAFORMAS[normalizarPlataforma(acceso.plataforma)];
-
-        const refCanal = await buscarUltimoMensajeCanal(email);
-        if (refCanal) {
-            const copia = await copiarMensajeCanal(chatId, refCanal.message_id, tecladoVolverMenu(), refCanal.channel_id);
-            if (copia && copia.data && copia.data.ok) {
-                await dbRun(
-                    `INSERT INTO historial_consultas (username, email_consultado, opcion, resultado) VALUES (?, ?, ?, ?)`,
-                    [usuario.username, email, `CANAL_DIRECTO:${plat.key}`, `MSG_${refCanal.message_id}`]
-                ).catch(() => {});
-                return;
-            }
-        }
-
         let infoVigencia = `\n📺 Plataforma: <b>${plat.badge}</b>`;
         if (acceso.registro) {
             const diasTxt = (typeof acceso.diasRestantes === 'number' && !Number.isNaN(acceso.diasRestantes))
@@ -2615,38 +2451,91 @@ async function manejarCallback(cb) {
 }
 
 // =========================================================================
-// 🔄 INICIO DEL BOT (LONG POLLING + CANAL EN TIEMPO REAL)
+// 🔄 INICIO DEL BOT (LONG POLLING + DIAGNÓSTICO DE WEBHOOK / 409)
 // =========================================================================
+async function prepararPolling() {
+    try {
+        const info = await tgApi('getWebhookInfo', null, 15000);
+        const webhookUrl = info.data && info.data.result ? info.data.result.url : '';
+        if (webhookUrl) {
+            console.warn('⚠️ Webhook detectado en Telegram:', webhookUrl, '-> Eliminando para usar getUpdates...');
+            await tgApi('deleteWebhook', { drop_pending_updates: false }, 15000);
+        }
+    } catch (err) {
+        console.error('⚠️ No se pudo verificar getWebhookInfo:', err.message);
+    }
+
+    try {
+        const me = await tgApi('getMe', null, 15000);
+        if (me.data && me.data.ok && me.data.result) {
+            console.log(`✅ Conectado a Telegram como @${me.data.result.username} (id=${me.data.result.id})`);
+        } else {
+            console.error('❌ getMe falló:', me.statusCode, me.raw || me.data);
+        }
+    } catch (err) {
+        console.error('❌ Error en getMe:', err.message);
+    }
+}
+
 async function iniciarPolling() {
     let offset = 0;
-    await tgApi('deleteWebhook', { drop_pending_updates: false }).catch(() => {});
-    console.log(`🤖 OASIS PROSTORE Bot activo. Dueños: ${ALL_OWNERS.map(o => '@' + o).join(', ')}`);
-    console.log(`📡 Escuchando canal en tiempo real: ${INBOX_CHANNEL_NAME} (${INBOX_CHANNEL_ID})`);
+    let erroresConsecutivos = 0;
 
-    while (true) {
+    await prepararPolling();
+    console.log(`🤖 OASIS PROSTORE Bot activo. Dueños: ${ALL_OWNERS.map(o => '@' + o).join(', ')}`);
+
+    while (pollingActivo) {
         try {
             const resp = await tgApi('getUpdates', {
                 offset,
                 timeout: 30,
-                allowed_updates: ['message', 'callback_query', 'channel_post', 'edited_channel_post']
-            });
+                allowed_updates: ['message', 'callback_query']
+            }, 45000);
 
-            const updates = (resp.data && resp.data.ok && Array.isArray(resp.data.result))
-                ? resp.data.result
-                : [];
+            if (!resp.data || !resp.data.ok) {
+                const code = resp.data && resp.data.error_code ? resp.data.error_code : resp.statusCode;
+                const desc = resp.data && resp.data.description ? resp.data.description : resp.raw;
+                console.error(`⚠️ getUpdates rechazado (${code}):`, desc);
+
+                if (code === 409) {
+                    console.error('🚨 Conflicto 409: otra instancia del bot está haciendo getUpdates con el mismo token.');
+                    await new Promise((r) => setTimeout(r, 10000));
+                } else {
+                    await new Promise((r) => setTimeout(r, 3000));
+                }
+                continue;
+            }
+
+            erroresConsecutivos = 0;
+            const updates = Array.isArray(resp.data.result) ? resp.data.result : [];
 
             for (const upd of updates) {
                 offset = upd.update_id + 1;
-                if (upd.message) await manejarMensaje(upd.message);
-                else if (upd.callback_query) await manejarCallback(upd.callback_query);
-                else if (upd.channel_post) await manejarPostCanalInbox(upd.channel_post);
-                else if (upd.edited_channel_post) await manejarPostCanalInbox(upd.edited_channel_post);
+                try {
+                    if (upd.message) await manejarMensaje(upd.message);
+                    else if (upd.callback_query) await manejarCallback(upd.callback_query);
+                } catch (errUpd) {
+                    console.error(`⚠️ Error procesando update ${upd.update_id}:`, errUpd.message);
+                }
             }
         } catch (err) {
-            console.error('⚠️ Error polling:', err.message);
-            await new Promise((r) => setTimeout(r, 3000));
+            erroresConsecutivos++;
+            const espera = Math.min(15000, 2000 * erroresConsecutivos);
+            console.error(`⚠️ Error polling (#${erroresConsecutivos}):`, err.message, `-> reintentando en ${espera}ms`);
+            await new Promise((r) => setTimeout(r, espera));
         }
     }
 }
 
+function cerrarLimpiamente(senal) {
+    console.log(`🛑 Recibida ${senal}, cerrando bot...`);
+    pollingActivo = false;
+    db.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000);
+}
+
+process.on('SIGTERM', () => cerrarLimpiamente('SIGTERM'));
+process.on('SIGINT', () => cerrarLimpiamente('SIGINT'));
+
 iniciarPolling();
+```[cite: 1]
